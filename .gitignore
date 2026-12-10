@@ -1,0 +1,30 @@
+# Datasets et archives volumineuses
+pants_straight_sides_1000/
+wb_pants_straight_1500/
+pants_straight_sides_1000.zip
+wb_pants_straight_1500.zip
+data/
+datasets/
+*.zip
+*.tar.gz
+*.7z
+
+# Fichiers temporaires Microsoft Office
+~$*
+
+# Python et environnements virtuels
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Système et IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
