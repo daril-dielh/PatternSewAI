@@ -1,11 +1,198 @@
-"""Script d'entraînement du modèle bi-vue."""
+"""Script d'entraînement du modèle bi-vue.
+
+Lancement (depuis la racine du projet) :
+    uv run python -m src.vision.train --epochs 5 --batch-size 16
+
+Sorties :
+    checkpoints/dual_view_pants.pt  (poids + métadonnées de normalisation)
+"""
 
 from __future__ import annotations
 
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from src.data.dataset import PantsDataset
+from src.data.transforms import build_eval_transforms
+from src.vision.model import DualViewPantsNet
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_INDEX = PROJECT_ROOT / "outputs" / "dataset_index.json"
+DEFAULT_OUT = PROJECT_ROOT / "checkpoints" / "dual_view_pants.pt"
+
+# Ordre fixe des paramètres = sortie de la tête `param_head` (5 valeurs).
+PARAM_NAMES: list[str] = ["length", "crotch_depth", "low_wideness", "wideness", "wb_thickness"]
+STYLE_NAMES: list[str] = ["pants_straight_sides", "wb_pants_straight"]
+
+
+def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    """Assemble un lot : images, labels de style, cibles normalisées et masques de présence.
+
+    Les paramètres absents d'un style (ex. ceinture pour pants_straight_sides) reçoivent
+    une valeur 0 et un masque 0, afin de ne pas être pris en compte dans la perte.
+    """
+    fronts = torch.stack([item["front"] for item in batch])
+    backs = torch.stack([item["back"] for item in batch])
+    styles = torch.tensor([STYLE_NAMES.index(item["style"]) for item in batch])
+
+    targets = torch.zeros(len(batch), len(PARAM_NAMES))
+    mask = torch.zeros(len(batch), len(PARAM_NAMES))
+    for i, item in enumerate(batch):
+        for j, name in enumerate(PARAM_NAMES):
+            entry = item["parameters"].get(name)
+            if entry is None:
+                continue
+            low, high = entry["range"]
+            span = high - low if high != low else 1.0
+            targets[i, j] = (entry["value"] - low) / span  # normalisation min-max dans [0, 1]
+            mask[i, j] = 1.0
+
+    return {
+        "front": fronts,
+        "back": backs,
+        "style": styles,
+        "targets": targets,
+        "mask": mask,
+        "garment_id": [item["garment_id"] for item in batch],
+    }
+
+
+def param_ranges(dataset: PantsDataset) -> dict[str, list[float]]:
+    """Récupère, pour chaque paramètre, l'intervalle de valeurs utilisé pour la normalisation."""
+    ranges: dict[str, list[float]] = {}
+    for item in dataset.samples:
+        spec = json.loads((dataset.root_dir / item["specification"]).read_text(encoding="utf-8"))
+        for name, entry in spec.get("parameters", {}).items():
+            ranges.setdefault(name, entry["range"])
+    return ranges
+
+
+def build_loaders(
+    index_path: Path,
+    root_dir: Path,
+    batch_size: int,
+    limit: int | None,
+) -> dict[str, DataLoader]:
+    """Crée les DataLoaders train et val. `limit` réduit le nombre d'exemples (test rapide)."""
+    transform = build_eval_transforms(image_size=224)
+    loaders: dict[str, DataLoader] = {}
+    for split, shuffle in (("train", True), ("val", False)):
+        dataset = PantsDataset(index_path, root_dir, split=split, transform=transform)
+        if limit is not None:
+            dataset.samples = dataset.samples[:limit]
+        loaders[split] = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            collate_fn=collate_batch,
+            num_workers=0,  # 0 = sûr sous Windows/WSL
+        )
+    return loaders
+
+
+def compute_loss(
+    style_logits: torch.Tensor,
+    param_pred: torch.Tensor,
+    batch: dict[str, Any],
+    param_weight: float = 1.0,
+) -> torch.Tensor:
+    """Perte = cross-entropy (style) + MSE masquée (paramètres présents seulement)."""
+    style_loss = nn.functional.cross_entropy(style_logits, batch["style"])
+    sq_err = (param_pred - batch["targets"]) ** 2 * batch["mask"]
+    param_loss = sq_err.sum() / batch["mask"].sum().clamp(min=1.0)
+    return style_loss + param_weight * param_loss
+
+
+def run_epoch(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None,
+) -> float:
+    """Une époque d'entraînement (si optimizer fourni) ou d'évaluation de perte (sinon)."""
+    training = optimizer is not None
+    model.train(training)
+    total, count = 0.0, 0
+    with torch.set_grad_enabled(training):
+        for batch in loader:
+            front = batch["front"].to(device)
+            back = batch["back"].to(device)
+            batch_on_device = {
+                k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()
+            }
+            style_logits, param_pred = model(front, back)
+            loss = compute_loss(style_logits, param_pred, batch_on_device)
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            total += loss.item() * len(batch["style"])
+            count += len(batch["style"])
+    return total / max(count, 1)
+
+
+def train(args: argparse.Namespace) -> None:
+    """Boucle complète : entraînement, suivi de la perte de validation, sauvegarde du meilleur modèle."""
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device : {device}")
+
+    loaders = build_loaders(args.index, PROJECT_ROOT, args.batch_size, args.limit)
+    print(f"Exemples : train={len(loaders['train'].dataset)} val={len(loaders['val'].dataset)}")
+
+    model = DualViewPantsNet(
+        num_styles=len(STYLE_NAMES), num_params=len(PARAM_NAMES), pretrained=args.pretrained
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+
+    best_val = float("inf")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    for epoch in range(1, args.epochs + 1):
+        train_loss = run_epoch(model, loaders["train"], device, optimizer)
+        val_loss = run_epoch(model, loaders["val"], device, None)
+        print(f"Époque {epoch}/{args.epochs} | train={train_loss:.4f} | val={val_loss:.4f}")
+
+        if val_loss < best_val:
+            best_val = val_loss
+            torch.save(
+                {
+                    "model_state": model.state_dict(),
+                    "param_names": PARAM_NAMES,
+                    "style_names": STYLE_NAMES,
+                    "param_ranges": param_ranges(loaders["train"].dataset),
+                    "epoch": epoch,
+                    "val_loss": val_loss,
+                },
+                args.out,
+            )
+            print(f"  -> meilleur modèle sauvegardé : {args.out}")
+
+
+def parse_args() -> argparse.Namespace:
+    """Arguments en ligne de commande."""
+    parser = argparse.ArgumentParser(description="Entraîne le modèle bi-vue PatternSewAI.")
+    parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--pretrained", action="store_true", help="Poids ImageNet (téléchargement).")
+    parser.add_argument(
+        "--limit", type=int, default=None, help="Ne garder que N exemples par split (test rapide)."
+    )
+    return parser.parse_args()
+
 
 def main() -> None:
-    """Point d'entrée de l'entraînement (à compléter avec la boucle sur PantsDataset)."""
-    raise NotImplementedError("Implémenter la boucle d'entraînement sur PantsDataset.")
+    """Point d'entrée CLI."""
+    train(parse_args())
 
 
 if __name__ == "__main__":
