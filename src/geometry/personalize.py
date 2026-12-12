@@ -27,6 +27,7 @@ def apply_seam_allowance(polygon: Polygon, allowance_cm: float) -> Polygon:
     """Ajoute une marge de couture uniforme autour d'une pièce de patron."""
     if allowance_cm <= 0:
         return polygon
+    # join_style="mitre" conserve des angles nets aux coins des pièces de patron.
     return polygon.buffer(allowance_cm, join_style="mitre")
 
 

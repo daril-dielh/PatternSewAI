@@ -105,6 +105,7 @@ def compute_loss(
     """Perte = cross-entropy (style) + MSE masquée (paramètres présents seulement)."""
     style_loss = nn.functional.cross_entropy(style_logits, batch["style"])
     sq_err = (param_pred - batch["targets"]) ** 2 * batch["mask"]
+    # clamp(min=1.0) évite une division par zéro si tous les paramètres d'un lot sont masqués.
     param_loss = sq_err.sum() / batch["mask"].sum().clamp(min=1.0)
     return style_loss + param_weight * param_loss
 
@@ -138,13 +139,30 @@ def run_epoch(
 
 
 def train(args: argparse.Namespace) -> None:
-    """Boucle complète : entraînement, suivi de la perte de validation, sauvegarde du meilleur modèle."""
+    """Boucle d'entraînement, suivi de la perte de validation et sauvegarde du meilleur modèle."""
+    if not args.index.is_file():
+        raise FileNotFoundError(
+            f"Index introuvable : {args.index}. "
+            "Exécutez d'abord : uv run python -m src.data.build_index"
+        )
+
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device : {device}")
 
-    loaders = build_loaders(args.index, PROJECT_ROOT, args.batch_size, args.limit)
-    print(f"Exemples : train={len(loaders['train'].dataset)} val={len(loaders['val'].dataset)}")
+    root_dir = getattr(args, "root_dir", PROJECT_ROOT)
+    loaders = build_loaders(args.index, root_dir, args.batch_size, args.limit)
+    n_train = len(loaders["train"].dataset)
+    n_val = len(loaders["val"].dataset)
+    if n_train == 0 or n_val == 0:
+        raise ValueError(
+            f"Splits insuffisants dans {args.index} (train={n_train}, val={n_val}). "
+            "Vérifiez que les datasets sont présents avant de générer l'index."
+        )
+    print(f"Exemples : train={n_train} val={n_val}")
+
+    # Calculé une seule fois avant la boucle pour éviter de relire les JSON à chaque sauvegarde.
+    ranges = param_ranges(loaders["train"].dataset)
 
     model = DualViewPantsNet(
         num_styles=len(STYLE_NAMES), num_params=len(PARAM_NAMES), pretrained=args.pretrained
@@ -165,7 +183,7 @@ def train(args: argparse.Namespace) -> None:
                     "model_state": model.state_dict(),
                     "param_names": PARAM_NAMES,
                     "style_names": STYLE_NAMES,
-                    "param_ranges": param_ranges(loaders["train"].dataset),
+                    "param_ranges": ranges,
                     "epoch": epoch,
                     "val_loss": val_loss,
                 },
@@ -183,7 +201,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--pretrained", action="store_true", help="Poids ImageNet (téléchargement).")
+    parser.add_argument(
+        "--pretrained", action="store_true", help="Poids ImageNet (téléchargement)."
+    )
     parser.add_argument(
         "--limit", type=int, default=None, help="Ne garder que N exemples par split (test rapide)."
     )

@@ -39,6 +39,8 @@ async def reconstruct_pattern(
         inseam_cm=inseam_cm,
         crotch_depth_cm=crotch_depth_cm,
     )
+    # État prototype : les entrées sont validées par Pydantic ; l'appel au pipeline
+    # vision (predict_from_images) + géométrie/export sera branché ici.
     return {
         "status": "accepted",
         "files": {

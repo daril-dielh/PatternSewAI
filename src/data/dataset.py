@@ -31,14 +31,18 @@ class PantsDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         item = self.samples[idx]
-        front_img = Image.open(self.root_dir / item["front_image"]).convert("RGB")
-        back_img = Image.open(self.root_dir / item["back_image"]).convert("RGB")
+        # Fermeture explicite des fichiers image après conversion RGB (évite les fuites de descripteurs).
+        with Image.open(self.root_dir / item["front_image"]) as img:
+            front_img = img.convert("RGB")
+        with Image.open(self.root_dir / item["back_image"]) as img:
+            back_img = img.convert("RGB")
         spec = json.loads((self.root_dir / item["specification"]).read_text(encoding="utf-8"))
 
         if self.transform is not None:
             front_img = self.transform(front_img)
             back_img = self.transform(back_img)
 
+        # `parameters` est conservé brut car certains styles (sans ceinture) omettent des clés.
         return {
             "garment_id": item["garment_id"],
             "style": item["style"],

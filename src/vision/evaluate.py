@@ -21,8 +21,11 @@ from src.vision.train import DEFAULT_INDEX, PARAM_NAMES, PROJECT_ROOT, collate_b
 DEFAULT_CHECKPOINT = PROJECT_ROOT / "checkpoints" / "dual_view_pants.pt"
 
 
-def load_model(checkpoint_path: Path, device: torch.device) -> tuple[DualViewPantsNet, dict[str, Any]]:
+def load_model(
+    checkpoint_path: Path, device: torch.device
+) -> tuple[DualViewPantsNet, dict[str, Any]]:
     """Charge le modèle entraîné et ses métadonnées depuis le checkpoint."""
+    # weights_only=False nécessaire pour relire les métadonnées (param_ranges, listes de noms).
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model = DualViewPantsNet(
         num_styles=len(checkpoint["style_names"]),
@@ -40,29 +43,35 @@ def evaluate_predictions(
     split: str = "test",
     batch_size: int = 16,
     limit: int | None = None,
+    root_dir: Path = PROJECT_ROOT,
 ) -> dict[str, float]:
     """Calcule l'accuracy du style et MAE/RMSE de chaque paramètre sur le split demandé.
 
     Les erreurs sont exprimées dans l'unité d'origine du paramètre (dé-normalisation
     à partir de l'intervalle `range` de la spécification).
     """
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint introuvable : {checkpoint_path}")
+    if not index_path.is_file():
+        raise FileNotFoundError(f"Index introuvable : {index_path}")
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, checkpoint = load_model(checkpoint_path, device)
 
-    dataset = PantsDataset(
-        index_path, PROJECT_ROOT, split=split, transform=build_eval_transforms(224)
-    )
+    dataset = PantsDataset(index_path, root_dir, split=split, transform=build_eval_transforms(224))
     if limit is not None:
         dataset.samples = dataset.samples[:limit]
+    if len(dataset) == 0:
+        raise ValueError(f"Aucun exemple trouvé pour le split '{split}' dans {index_path}.")
     loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate_batch)
 
     ranges: dict[str, list[float]] = checkpoint["param_ranges"]
-    style_names: list[str] = checkpoint["style_names"]
+    param_names: list[str] = checkpoint.get("param_names", PARAM_NAMES)
 
     correct, total = 0, 0
-    abs_err_sum = {name: 0.0 for name in PARAM_NAMES}
-    sq_err_sum = {name: 0.0 for name in PARAM_NAMES}
-    count = {name: 0 for name in PARAM_NAMES}
+    abs_err_sum = {name: 0.0 for name in param_names}
+    sq_err_sum = {name: 0.0 for name in param_names}
+    count = {name: 0 for name in param_names}
 
     with torch.no_grad():
         for batch in loader:
@@ -71,7 +80,8 @@ def evaluate_predictions(
             correct += (pred_style == batch["style"]).sum().item()
             total += len(batch["style"])
 
-            for j, name in enumerate(PARAM_NAMES):
+            for j, name in enumerate(param_names):
+                # On ignore les paramètres absents du style (mask == 0, ex. sans ceinture).
                 present = batch["mask"][:, j] > 0
                 if not present.any():
                     continue
@@ -88,13 +98,12 @@ def evaluate_predictions(
         "style_accuracy": correct / max(total, 1),
         "n_samples": float(total),
     }
-    for name in PARAM_NAMES:
+    for name in param_names:
         if count[name] == 0:
             continue
         metrics[f"{name}_mae"] = abs_err_sum[name] / count[name]
         metrics[f"{name}_rmse"] = (sq_err_sum[name] / count[name]) ** 0.5
 
-    _ = style_names  # réservé pour un rapport par style
     return metrics
 
 

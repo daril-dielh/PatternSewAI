@@ -30,6 +30,8 @@ if st.button("Générer le patron", type="primary"):
     if front_file is None or back_file is None:
         st.warning("Veuillez importer les deux vues (face et dos) avant de lancer.")
     else:
+        # État prototype : confirme la réception des 2 vues et des mensurations avant
+        # le branchement complet vers l'API FastAPI (/reconstruct) et les exports SVG/PDF/DXF.
         st.success(
             f"Entrées prêtes (taille={waist} cm, bassin={hip} cm, longueur={outseam} cm). "
             "Connectez l'appel vers src/api ou src/vision + src/geometry."

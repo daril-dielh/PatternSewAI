@@ -11,7 +11,11 @@ def predict_from_images(
     back_path: Path,
     checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Prédit le style et les paramètres géométriques d'un pantalon à partir de 2 vues."""
+    """Prédit le style et les paramètres géométriques d'un pantalon à partir de 2 vues.
+
+    Note prototype : cette fonction est actuellement un stub retournant des valeurs fixes.
+    Elle sera connectée à `load_model` (src.vision.evaluate) et `build_eval_transforms`.
+    """
     return {
         "style": "pants_straight_sides",
         "parameters": {

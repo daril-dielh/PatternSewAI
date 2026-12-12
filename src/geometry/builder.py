@@ -12,6 +12,7 @@ def panel_to_polygon(panel: PanelSpec) -> Polygon:
     coords = [(float(x), float(y)) for x, y in panel.vertices]
     polygon = Polygon(coords)
     if not polygon.is_valid:
+        # Répare d'éventuelles auto-intersections mineures dans les sommets bruts.
         polygon = polygon.buffer(0)
     return polygon
 

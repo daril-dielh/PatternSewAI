@@ -18,8 +18,10 @@ class DualViewPantsNet(nn.Module):
         weights = models.ResNet18_Weights.DEFAULT if pretrained else None
         backbone = models.resnet18(weights=weights)
         feat_dim = backbone.fc.in_features
+        # Remplacement de la tête de classification ImageNet pour extraire le vecteur de caractéristiques.
         backbone.fc = nn.Identity()
 
+        # Encodeur siamois partagé : les vues face et dos passent dans le même ResNet18.
         self.encoder = backbone
         self.fusion = nn.Sequential(
             nn.Linear(feat_dim * 2, 256),
@@ -29,9 +31,7 @@ class DualViewPantsNet(nn.Module):
         self.style_head = nn.Linear(256, num_styles)
         self.param_head = nn.Linear(256, num_params)
 
-    def forward(
-        self, front: torch.Tensor, back: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, front: torch.Tensor, back: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Retourne les logits de style et les paramètres géométriques prédits."""
         front_feat = self.encoder(front)
         back_feat = self.encoder(back)
