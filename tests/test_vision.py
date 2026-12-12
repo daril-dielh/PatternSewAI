@@ -12,6 +12,7 @@ from PIL import Image
 
 from src.vision.evaluate import evaluate_predictions
 from src.vision.model import DualViewPantsNet
+from src.vision.predict import predict_from_images
 from src.vision.train import PARAM_NAMES, STYLE_NAMES, collate_batch, compute_loss, train
 
 
@@ -184,3 +185,39 @@ def test_evaluate_predictions_on_synthetic_checkpoint(tmp_path: Path) -> None:
         assert f"{name}_mae" in metrics
         assert f"{name}_rmse" in metrics
         assert metrics[f"{name}_rmse"] + 1e-6 >= metrics[f"{name}_mae"] >= 0.0
+
+
+def test_predict_from_images_checkpoint_and_fallback(tmp_path: Path) -> None:
+    """Vérifie predict_from_images avec checkpoint synthétique, erreur et fallback."""
+    front = tmp_path / "front.png"
+    back = tmp_path / "back.png"
+    Image.new("RGB", (32, 32), color=(80, 90, 100)).save(front)
+    Image.new("RGB", (32, 32), color=(90, 100, 110)).save(back)
+
+    missing_ckpt = tmp_path / "missing.pt"
+    with pytest.raises(FileNotFoundError):
+        predict_from_images(front, back, missing_ckpt)
+
+    fallback = predict_from_images(front, back, missing_ckpt, allow_fallback=True)
+    assert fallback["mode"] == "fallback"
+    assert fallback["style"] in STYLE_NAMES
+
+    model = DualViewPantsNet(num_styles=len(STYLE_NAMES), num_params=len(PARAM_NAMES))
+    ckpt_path = tmp_path / "ckpt.pt"
+    torch.save(
+        {
+            "model_state": model.state_dict(),
+            "param_names": PARAM_NAMES,
+            "style_names": STYLE_NAMES,
+            "param_ranges": {name: [0.0, 1.0] for name in PARAM_NAMES},
+        },
+        ckpt_path,
+    )
+    pred = predict_from_images(front, back, ckpt_path)
+    assert pred["mode"] == "model"
+    assert pred["style"] in STYLE_NAMES
+    assert 0.0 <= pred["confidence"] <= 1.0
+    if pred["style"] == "pants_straight_sides":
+        assert set(pred["parameters"]) == {"length", "crotch_depth", "low_wideness"}
+    else:
+        assert set(pred["parameters"]) == set(PARAM_NAMES)
