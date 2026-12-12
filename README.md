@@ -7,49 +7,164 @@ Reconstruction et personnalisation automatiques de patrons de couture 2D à part
 - **Entrées** : photo/vue de face + photo/vue de dos + mensurations corporelles.
 - **Sorties** : pièces de patron 2D reconstruites et personnalisées (`SVG`, `PDF`, `DXF`).
 
-## Environnement WSL Ubuntu avec `uv`
+---
 
-Ce projet utilise **`uv`** pour le versionnage Python (`.python-version` → `3.11`), le verrouillage des dépendances (`pyproject.toml` + `uv.lock`) et l'environnement virtuel (`.venv`).
+## Guide complet étape par étape (du setup jusqu'à Streamlit)
 
-### Installation (dans WSL Ubuntu)
+### Étape 1 — Prérequis et installation de l'environnement (`uv`)
+
+Ce projet utilise **`uv`** pour gérer Python (`.python-version` → `3.11`), le verrouillage des dépendances (`pyproject.toml` + `uv.lock`) et l'environnement virtuel (`.venv`).
+
 ```bash
 # 1. Installer uv (si absent)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. Créer le .venv et installer les dépendances exactes
-#    (UV_LINK_MODE=copy : requis/particulièrement adapté quand le projet est
-#     sur /mnt/c, le cache uv étant sur le système de fichiers Linux/WSL)
+#    (UV_LINK_MODE=copy est recommandé sous WSL quand le projet est sur /mnt/c)
 UV_LINK_MODE=copy uv sync
 ```
 
-> **Notes environnement (constatées sur cette machine)**
-> - Aucun GPU NVIDIA détecté dans WSL (`torch.cuda.is_available() == False`, CPU Intel i9) : l'entraînement se fera sur CPU. Les wheels CUDA de PyTorch (~5 Gio sur les ~6,1 Gio du `.venv`) peuvent être remplacés par un build CPU-only si l'espace disque est contraint.
-> - Le projet étant sur le disque Windows (`/mnt/c`, ~28 Gio libres après installation), surveiller l'espace disque.
+> **Notes environnement (WSL / CPU)**
+> - Si aucun GPU NVIDIA n'est disponible (`torch.cuda.is_available() == False`), l'entraînement et l'évaluation s'exécutent automatiquement sur CPU.
+> - Surveillez l'espace disque disponible (les dépendances PyTorch occupent plusieurs Gio dans `.venv/`).
 
-### Commandes utiles
+---
+
+### Étape 2 — Placer les datasets locaux
+
+Placez les dossiers de données à la racine du dépôt (ils sont ignorés par Git dans `.gitignore`) :
+- `pants_straight_sides_1000/` : 1 000 pantalons droits **sans ceinture** (paramètres : `length`, `crotch_depth`, `low_wideness`).
+- `wb_pants_straight_1500/` : 1 500 pantalons droits **avec ceinture** (paramètres : `length`, `crotch_depth`, `low_wideness`, `wideness`, `wb_thickness`).
+
+Chaque sous-dossier `<garment_id>/` doit contenir :
+- `<garment_id>_camera_front.png`
+- `<garment_id>_camera_back.png`
+- `specification.json`
+
+---
+
+### Étape 3 — Générer l'index et le découpage `train` / `val` / `test`
+
+Cette commande scanne les deux datasets, attribue un split déterministe par identifiant de vêtement (`80 %` train, `10 %` val, `10 %` test, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
+
 ```bash
-# Lancer les tests
-uv run pytest
-
-# Vérifier le style du code
-uv run ruff check .
-
-# Lancer l'API FastAPI
-uv run uvicorn src.api.main:app --reload
-
-# Lancer l'interface Streamlit
-uv run streamlit run app/streamlit_app.py
+uv run python -m src.data.build_index
 ```
 
-## Datasets locaux (non suivis par Git)
-Placez les dossiers de données à la racine du dépôt :
-- `pants_straight_sides_1000/` (1 000 pantalons droits sans ceinture)
-- `wb_pants_straight_1500/` (1 500 pantalons droits avec ceinture)
+Sortie attendue :
+- `outputs/dataset_index.json` (ignoré par Git).
+
+---
+
+### Étape 4 — Entraîner le modèle bi-vue (`DualViewPantsNet`)
+
+Le modèle (`src/vision/model.py`) utilise un encodeur ResNet18 partagé pour les vues face et dos, puis prédit simultanément le style du pantalon (classification) et jusqu'à 5 paramètres géométriques (régression avec masquage des paramètres absents de ceinture).
+
+#### Option A — Vérification rapide sur un petit lot (`--limit`)
+```bash
+uv run python -m src.vision.train --epochs 2 --batch-size 4 --limit 16
+```
+
+#### Option B — Entraînement complet (recommandé avec poids ImageNet)
+```bash
+uv run python -m src.vision.train --epochs 5 --batch-size 16 --pretrained
+```
+
+Principales options disponibles (`src/vision/train.py`) :
+- `--index` : chemin de l'index JSON (défaut : `outputs/dataset_index.json`)
+- `--out` : chemin du checkpoint de sortie (défaut : `checkpoints/dual_view_pants.pt`)
+- `--epochs` : nombre d'époques (défaut : `5`)
+- `--batch-size` : taille des lots (défaut : `16`)
+- `--lr` : taux d'apprentissage Adam (défaut : `1e-4`)
+- `--seed` : graine aléatoire (défaut : `42`)
+- `--pretrained` : télécharge et initialise le backbone avec `ResNet18_Weights.DEFAULT`
+- `--limit` : limite le nombre d'exemples par split (utile pour tester rapidement)
+
+Sortie :
+- `checkpoints/dual_view_pants.pt` (meilleur modèle selon la perte de validation, incluant les poids et les `param_ranges` nécessaires à la dé-normalisation).
+
+---
+
+### Étape 5 — Évaluer le modèle entraîné
+
+Calcule l'exactitude sur le style (`style_accuracy`) ainsi que la `MAE` et la `RMSE` de chaque paramètre dans son unité d'origine (uniquement sur les échantillons où le paramètre est présent) :
+
+```bash
+uv run python -m src.vision.evaluate --split test
+```
+
+Options disponibles (`src/vision/evaluate.py`) :
+- `--checkpoint` : chemin du checkpoint (défaut : `checkpoints/dual_view_pants.pt`)
+- `--index` : chemin de l'index JSON (défaut : `outputs/dataset_index.json`)
+- `--split` : split à évaluer parmi `train`, `val`, `test` (défaut : `test`)
+- `--limit` : limite le nombre d'exemples évalués
+
+---
+
+### Étape 6 — Exécuter les tests et vérifier la conformité du code
+
+Les tests fonctionnent même sans les datasets complets (ils utilisent des données synthétiques, et vérifient les données réelles si elles sont présentes) :
+
+```bash
+# Suite de tests unitaires et d'intégration
+uv run pytest -v
+
+# Vérification du linter
+uv run ruff check .
+
+# Vérification du formatage
+uv run ruff format --check .
+```
+
+Tests couverts dans `tests/` :
+- `tests/test_data.py` : absence de fuite d'ID entre splits (`train`/`val`/`test`).
+- `tests/test_vision.py` : dimensions du modèle, masquage de `wideness`/`wb_thickness`, perte masquée, gardes d'erreur et calcul `MAE`/`RMSE`.
+- `tests/test_geometry.py` : construction des polygones Shapely, marge de couture, exports `SVG`, `DXF` (calques par pièce) et `PDF`.
+- `tests/test_api.py` : endpoints `GET /health` et `POST /reconstruct`.
+
+---
+
+### Étape 7 — Lancer l'API FastAPI (optionnel)
+
+```bash
+uv run uvicorn src.api.main:app --reload
+```
+
+- Vérification de santé : `GET http://127.0.0.1:8000/health` → `{"status": "ok", "prototype": "pants-v1"}`
+- Documentation interactive Swagger : `http://127.0.0.1:8000/docs`
+- Endpoint de reconstruction : `POST /reconstruct` (reçoit `front_image`, `back_image` et les 7 mensurations validées par `MeasurementsInput`).
+
+---
+
+### Étape 8 — Lancer et utiliser la page Streamlit
+
+1. **Démarrer le serveur Streamlit** depuis la racine du projet :
+   ```bash
+   uv run streamlit run app/streamlit_app.py
+   ```
+2. **Ouvrir l'interface** dans votre navigateur à l'adresse affichée dans le terminal (par défaut `http://localhost:8501`).
+3. **Importer les deux vues du pantalon** :
+   - Dans la colonne de gauche (**Photo vue de face**), chargez l'image de face (`.png`, `.jpg` ou `.jpeg`).
+   - Dans la colonne de droite (**Photo vue de dos**), chargez l'image de dos (`.png`, `.jpg` ou `.jpeg`).
+4. **Saisir les mensurations corporelles (en cm)** :
+   - **Tour de taille** (`40` à `160` cm, défaut `76.0`)
+   - **Tour de bassin** (`60` à `180` cm, défaut `98.0`)
+   - **Tour de cuisse** (`30` à `100` cm, défaut `58.0`)
+   - **Tour de bas** (`20` à `90` cm, défaut `40.0`)
+   - **Longueur latérale** (`60` à `140` cm, défaut `102.0`)
+   - **Entrejambe** (`45` à `110` cm, défaut `76.0`)
+   - **Hauteur de fourche** (`15` à `45` cm, défaut `26.0`)
+5. **Cliquer sur « Générer le patron »** :
+   - Si l'une des deux images est manquante, un avertissement invite à importer les deux vues.
+   - Lorsque les deux vues et les mensurations sont présentes, l'interface valide les entrées et affiche le récapitulatif.
+   - *Note prototype* : dans cette version, `src/vision/predict.py`, `POST /reconstruct` et le bouton Streamlit valident le flux d'entrée et sont prêts à être connectés au générateur géométrique et aux exports `SVG`/`PDF`/`DXF` (`src/geometry/`).
+
+---
 
 ## Architecture du dépôt
-- `src/data/` : indexation des pantalons, split `train/val/test` par ID vêtement, `Dataset` PyTorch.
-- `src/vision/` : modèle bi-vue (face + dos), entraînement, évaluation et prédiction.
-- `src/geometry/` : lecture de `specification.json`, reconstruction 2D, personnalisation par mensurations, export SVG/PDF/DXF.
-- `src/api/` : API FastAPI reliant la prédiction et le moteur géométrique.
-- `app/` : interface web Streamlit pour la démonstration.
+- `src/data/` : indexation des pantalons (`build_index.py`), split `train/val/test` par ID vêtement, `Dataset` PyTorch (`dataset.py`), prétraitements (`transforms.py`).
+- `src/vision/` : modèle bi-vue (`model.py`), entraînement (`train.py`), évaluation (`evaluate.py`), point d'entrée d'inférence (`predict.py`, actuellement stub).
+- `src/geometry/` : lecture de `specification.json` (`parser.py`), reconstruction 2D (`builder.py`), personnalisation par mensurations (`personalize.py`), export `SVG`/`PDF`/`DXF` (`exporter.py`).
+- `src/api/` : API FastAPI (`main.py`, `schemas.py`).
+- `app/` : interface web Streamlit (`streamlit_app.py`).
 - `tests/` : tests unitaires et d'intégration (`pytest`).
