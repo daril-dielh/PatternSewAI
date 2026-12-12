@@ -8,8 +8,9 @@ import ezdxf
 
 from src.geometry.builder import build_pattern_polygons
 from src.geometry.exporter import export_dxf, export_pdf, export_svg
+from src.geometry.parametric import build_parametric_pants_pattern, summarize_pattern_panels
 from src.geometry.parser import PanelSpec, PatternSpecification, load_specification
-from src.geometry.personalize import apply_seam_allowance
+from src.geometry.personalize import BodyMeasurements, apply_seam_allowance
 
 
 def test_build_and_export_synthetic_panel(tmp_path: Path) -> None:
@@ -62,3 +63,39 @@ def test_load_real_specification_if_present() -> None:
     polygons = build_pattern_polygons(spec)
     assert {"Lfront", "Rfront", "Lback", "Rback"}.issubset(polygons.keys())
     assert all(poly.is_valid and poly.area > 0 for poly in polygons.values())
+
+
+def test_build_parametric_pants_pattern_both_styles(tmp_path: Path) -> None:
+    """Vérifie la génération 2D paramétrique avec et sans ceinture puis export."""
+    measurements = BodyMeasurements(
+        waist_cm=76.0,
+        hip_cm=98.0,
+        thigh_cm=58.0,
+        hem_cm=40.0,
+        outseam_cm=102.0,
+        inseam_cm=76.0,
+        crotch_depth_cm=26.0,
+        ease_cm=2.0,
+        seam_allowance_cm=1.0,
+    )
+
+    no_wb = build_parametric_pants_pattern(
+        "pants_straight_sides",
+        {"length": 10.0, "crotch_depth": 1.0, "low_wideness": 0.0},
+        measurements,
+    )
+    assert set(no_wb) == {"Lfront", "Rfront", "Lback", "Rback"}
+    assert all(poly.is_valid and poly.area > 0 for poly in no_wb.values())
+
+    with_wb = build_parametric_pants_pattern(
+        "wb_pants_straight",
+        {"length": 0.0, "crotch_depth": 0.0, "low_wideness": 0.9, "wb_thickness": 1.2},
+        measurements,
+    )
+    assert set(with_wb) == {"Lfront", "Rfront", "Lback", "Rback", "wb_front", "wb_back"}
+    assert all(poly.is_valid and poly.area > 0 for poly in with_wb.values())
+
+    summary = summarize_pattern_panels(with_wb)
+    assert summary["Lback"]["width_cm"] > summary["Lfront"]["width_cm"]
+    svg_out = export_svg(with_wb, tmp_path / "parametric.svg")
+    assert svg_out.is_file() and svg_out.stat().st_size > 0
