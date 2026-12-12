@@ -101,7 +101,19 @@ Options disponibles (`src/vision/evaluate.py`) :
 
 ---
 
-### Étape 6 — Exécuter les tests et vérifier la conformité du code
+### Étape 6 — Tester l'inférence sur une paire d'images (CLI)
+
+Une fois `checkpoints/dual_view_pants.pt` généré, vous pouvez tester une prédiction directe sur deux vues :
+
+```bash
+uv run python -m src.vision.predict \
+  --front pants_straight_sides_1000/pants_straight_sides_02LK7BEVSJ/pants_straight_sides_02LK7BEVSJ_camera_front.png \
+  --back pants_straight_sides_1000/pants_straight_sides_02LK7BEVSJ/pants_straight_sides_02LK7BEVSJ_camera_back.png
+```
+
+---
+
+### Étape 7 — Exécuter les tests et vérifier la conformité du code
 
 Les tests fonctionnent même sans les datasets complets (ils utilisent des données synthétiques, et vérifient les données réelles si elles sont présentes) :
 
@@ -117,14 +129,14 @@ uv run ruff format --check .
 ```
 
 Tests couverts dans `tests/` :
-- `tests/test_data.py` : absence de fuite d'ID entre splits (`train`/`val`/`test`).
-- `tests/test_vision.py` : dimensions du modèle, masquage de `wideness`/`wb_thickness`, perte masquée, gardes d'erreur et calcul `MAE`/`RMSE`.
-- `tests/test_geometry.py` : construction des polygones Shapely, marge de couture, exports `SVG`, `DXF` (calques par pièce) et `PDF`.
-- `tests/test_api.py` : endpoints `GET /health` et `POST /reconstruct`.
+- `tests/test_data.py` : absence de fuite d'ID entre splits (`train`/`val`/`test`) et filtrage des images corrompues.
+- `tests/test_vision.py` : dimensions du modèle, masquage de `wideness`/`wb_thickness`, perte masquée, gardes d'erreur, calcul `MAE`/`RMSE` et `predict_from_images`.
+- `tests/test_geometry.py` : construction des polygones Shapely, générateur paramétrique 2D (avec/sans ceinture), marge de couture, exports `SVG`, `DXF` (calques par pièce) et `PDF`.
+- `tests/test_api.py` : endpoints `GET /health`, `POST /reconstruct`, `GET /exports/{job_id}/{fmt}` et rejet d'images invalides.
 
 ---
 
-### Étape 7 — Lancer l'API FastAPI (optionnel)
+### Étape 8 — Lancer l'API FastAPI (optionnel)
 
 ```bash
 uv run uvicorn src.api.main:app --reload
@@ -132,11 +144,11 @@ uv run uvicorn src.api.main:app --reload
 
 - Vérification de santé : `GET http://127.0.0.1:8000/health` → `{"status": "ok", "prototype": "pants-v1"}`
 - Documentation interactive Swagger : `http://127.0.0.1:8000/docs`
-- Endpoint de reconstruction : `POST /reconstruct` (reçoit `front_image`, `back_image` et les 7 mensurations validées par `MeasurementsInput`).
+- Endpoint de reconstruction : `POST /reconstruct` (reçoit `front_image`, `back_image`, les 7 mensurations + `ease_cm`, `seam_allowance_cm`, `allow_fallback`, puis génère et expose les exports via `GET /exports/{job_id}/{svg|pdf|dxf}`).
 
 ---
 
-### Étape 8 — Lancer et utiliser la page Streamlit
+### Étape 9 — Lancer et utiliser la page Streamlit
 
 1. **Démarrer le serveur Streamlit** depuis la racine du projet :
    ```bash
@@ -146,7 +158,8 @@ uv run uvicorn src.api.main:app --reload
 3. **Importer les deux vues du pantalon** :
    - Dans la colonne de gauche (**Photo vue de face**), chargez l'image de face (`.png`, `.jpg` ou `.jpeg`).
    - Dans la colonne de droite (**Photo vue de dos**), chargez l'image de dos (`.png`, `.jpg` ou `.jpeg`).
-4. **Saisir les mensurations corporelles (en cm)** :
+   - Un aperçu de chaque photo s'affiche automatiquement.
+4. **Saisir les mensurations corporelles et options de coupe (en cm)** :
    - **Tour de taille** (`40` à `160` cm, défaut `76.0`)
    - **Tour de bassin** (`60` à `180` cm, défaut `98.0`)
    - **Tour de cuisse** (`30` à `100` cm, défaut `58.0`)
@@ -154,17 +167,20 @@ uv run uvicorn src.api.main:app --reload
    - **Longueur latérale** (`60` à `140` cm, défaut `102.0`)
    - **Entrejambe** (`45` à `110` cm, défaut `76.0`)
    - **Hauteur de fourche** (`15` à `45` cm, défaut `26.0`)
+   - **Aisance** (`0` à `20` cm, défaut `2.0`) et **Marge de couture** (`0` à `5` cm, défaut `1.0`).
+   - **Mode démo si checkpoint absent** : activé automatiquement si `checkpoints/dual_view_pants.pt` n'existe pas encore (décochez-le ou entraînez le modèle pour utiliser la vraie inférence).
 5. **Cliquer sur « Générer le patron »** :
-   - Si l'une des deux images est manquante, un avertissement invite à importer les deux vues.
-   - Lorsque les deux vues et les mensurations sont présentes, l'interface valide les entrées et affiche le récapitulatif.
-   - *Note prototype* : dans cette version, `src/vision/predict.py`, `POST /reconstruct` et le bouton Streamlit valident le flux d'entrée et sont prêts à être connectés au générateur géométrique et aux exports `SVG`/`PDF`/`DXF` (`src/geometry/`).
+   - Le style prédit (`pants_straight_sides` ou `wb_pants_straight`), la confiance, les paramètres et les dimensions (cm / cm²) de chaque pièce (`Lfront`, `Rfront`, `Lback`, `Rback`, + `wb_front`/`wb_back` si ceinture) s'affichent.
+   - Une figure 2D montre toutes les pièces reconstruites avec marges de couture.
+   - Trois boutons permettent de télécharger directement le patron personnalisé aux formats **SVG**, **PDF** et **DXF**.
 
 ---
 
 ## Architecture du dépôt
 - `src/data/` : indexation des pantalons (`build_index.py`), split `train/val/test` par ID vêtement, `Dataset` PyTorch (`dataset.py`), prétraitements (`transforms.py`).
-- `src/vision/` : modèle bi-vue (`model.py`), entraînement (`train.py`), évaluation (`evaluate.py`), point d'entrée d'inférence (`predict.py`, actuellement stub).
-- `src/geometry/` : lecture de `specification.json` (`parser.py`), reconstruction 2D (`builder.py`), personnalisation par mensurations (`personalize.py`), export `SVG`/`PDF`/`DXF` (`exporter.py`).
+- `src/vision/` : modèle bi-vue (`model.py`), entraînement (`train.py`), évaluation (`evaluate.py`), inférence (`predict.py`).
+- `src/geometry/` : lecture de `specification.json` (`parser.py`), reconstruction 2D (`builder.py`, `parametric.py`), personnalisation par mensurations (`personalize.py`), export `SVG`/`PDF`/`DXF` (`exporter.py`).
+- `src/pipeline.py` : orchestration complète vision → géométrie paramétrique → exports.
 - `src/api/` : API FastAPI (`main.py`, `schemas.py`).
 - `app/` : interface web Streamlit (`streamlit_app.py`).
 - `tests/` : tests unitaires et d'intégration (`pytest`).
