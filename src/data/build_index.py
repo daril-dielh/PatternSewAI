@@ -7,6 +7,8 @@ import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from PIL import Image, UnidentifiedImageError
+
 DEFAULT_DATASETS: dict[str, str] = {
     "pants_straight_sides": "pants_straight_sides_1000",
     "wb_pants_straight": "wb_pants_straight_1500",
@@ -25,12 +27,32 @@ class GarmentSample:
     split: str
 
 
+def _is_valid_sample(front: Path, back: Path, spec: Path) -> bool:
+    """Vérifie que les deux images PNG et le fichier specification.json sont lisibles."""
+    try:
+        for img_path in (front, back):
+            with Image.open(img_path) as img:
+                img.load()
+        json.loads(spec.read_text(encoding="utf-8"))
+    except (
+        OSError,
+        UnidentifiedImageError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
+        print(f"Échantillon ignoré (fichier corrompu : {front.parent.name}) -> {exc}")
+        return False
+    return True
+
+
 def scan_datasets(
     root_dir: Path,
     datasets: dict[str, str] | None = None,
     seed: int = 42,
     train_ratio: float = 0.8,
     val_ratio: float = 0.1,
+    verify_files: bool = False,
 ) -> list[GarmentSample]:
     """Parcourt les dossiers de datasets et attribue un split par ID de vêtement."""
     sources = datasets or DEFAULT_DATASETS
@@ -48,8 +70,11 @@ def scan_datasets(
             front = sample_dir / f"{gid}_camera_front.png"
             back = sample_dir / f"{gid}_camera_back.png"
             spec = sample_dir / "specification.json"
-            if front.is_file() and back.is_file() and spec.is_file():
-                raw_items.append((gid, style, front, back, spec))
+            if not (front.is_file() and back.is_file() and spec.is_file()):
+                continue
+            if verify_files and not _is_valid_sample(front, back, spec):
+                continue
+            raw_items.append((gid, style, front, back, spec))
 
     rng = random.Random(seed)
     rng.shuffle(raw_items)
@@ -89,7 +114,8 @@ def save_index(samples: list[GarmentSample], output_path: Path) -> None:
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parents[2]
-    records = scan_datasets(project_root)
+    # verify_files=True écarte les images tronquées ou JSON invalides lors de l'indexation.
+    records = scan_datasets(project_root, verify_files=True)
     out = project_root / "outputs" / "dataset_index.json"
     save_index(records, out)
     print(f"Index généré : {len(records)} pantalons -> {out}")

@@ -45,7 +45,7 @@ Chaque sous-dossier `<garment_id>/` doit contenir :
 
 ### Étape 3 — Générer l'index et le découpage `train` / `val` / `test`
 
-Cette commande scanne les deux datasets, attribue un split déterministe par identifiant de vêtement (`80 %` train, `10 %` val, `10 %` test, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
+Cette commande scanne les deux datasets, vérifie l'intégrité des images PNG et des fichiers `specification.json` (les échantillons corrompus ou tronqués sont ignorés avec un avertissement), attribue un split déterministe par identifiant de vêtement (`80 %` train, `10 %` val, `10 %` test, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
 
 ```bash
 uv run python -m src.data.build_index
