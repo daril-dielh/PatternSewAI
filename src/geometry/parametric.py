@@ -1,10 +1,25 @@
-"""Génération paramétrique de pièces de patron 2D (pantalon) en centimètres."""
+"""Génération paramétrique de pièces de patron 2D (pantalon) avec courbes de patronage."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from shapely.geometry import Polygon
 
 from src.geometry.personalize import BodyMeasurements, apply_seam_allowance
+
+
+@dataclass(frozen=True)
+class PanelCAD:
+    """Représentation CAO complète d'une pièce de patron (couture, coupe, repères)."""
+
+    name: str
+    role: str  # "front" | "back" | "waistband"
+    seam_polygon: Polygon
+    cut_polygon: Polygon
+    grainline: tuple[tuple[float, float], tuple[float, float]]
+    notches: list[tuple[tuple[float, float], tuple[float, float]]]
+    reference_lines: list[tuple[str, tuple[float, float], tuple[float, float]]]
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -12,50 +27,314 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def _make_leg_panel(
+def _quad_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int = 10,
+) -> list[tuple[float, float]]:
+    """Échantillonne une courbe de Bézier quadratique."""
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1.0 - t
+        x = u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0]
+        y = u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1]
+        pts.append((x, y))
+    return pts
+
+
+def _cubic_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int = 14,
+) -> list[tuple[float, float]]:
+    """Échantillonne une courbe de Bézier cubique."""
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1.0 - t
+        x = (u**3) * p0[0] + 3.0 * (u**2) * t * p1[0] + 3.0 * u * (t**2) * p2[0] + (t**3) * p3[0]
+        y = (u**3) * p0[1] + 3.0 * (u**2) * t * p1[1] + 3.0 * u * (t**2) * p2[1] + (t**3) * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def _mirror_x(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Miroir horizontal autour de l'axe du droit-fil (x = 0)."""
+    return [(-x, y) for x, y in pts]
+
+
+def _style_modulators(style: str, predicted_params: dict[str, float]) -> dict[str, float]:
+    """Traduit les 5 paramètres prédits par l'IA en facteurs géométriques bornés."""
+    raw_len = predicted_params.get("length")
+    length_factor = _clamp(1.0 + raw_len / 280.0, 0.90, 1.10) if raw_len is not None else 1.0
+
+    raw_crotch = predicted_params.get("crotch_depth")
+    crotch_delta_cm = _clamp(raw_crotch * 0.45, -3.5, 3.5) if raw_crotch is not None else 0.0
+
+    raw_wide = predicted_params.get("wideness")
+    if raw_wide is not None and style == "wb_pants_straight":
+        wideness_factor = _clamp(0.92 + (raw_wide - 1.2) * 0.55, 0.92, 1.22)
+    else:
+        wideness_factor = 1.0
+
+    raw_low = predicted_params.get("low_wideness")
+    if raw_low is None:
+        hem_factor = 1.0
+    elif 0.3 <= raw_low <= 1.3 and style == "wb_pants_straight":
+        hem_factor = _clamp(0.82 + (raw_low - 0.4) * 0.50, 0.80, 1.24)
+    else:
+        hem_factor = _clamp(1.0 + raw_low / 65.0, 0.80, 1.24)
+
+    raw_wb = predicted_params.get("wb_thickness")
+    wb_scale = _clamp(raw_wb, 0.65, 1.90) if raw_wb is not None else 1.0
+
+    return {
+        "length_factor": length_factor,
+        "crotch_delta_cm": crotch_delta_cm,
+        "wideness_factor": wideness_factor,
+        "hem_factor": hem_factor,
+        "wb_scale": wb_scale,
+    }
+
+
+def _build_leg_panel_cad(
+    name: str,
+    role: str,
     waist_w: float,
     hip_w: float,
+    knee_w: float,
     hem_w: float,
     total_h: float,
     crotch_drop: float,
     crotch_ext: float,
-    mirror_x: bool = False,
-) -> Polygon:
-    """Construit le polygone 2D d'une jambe (devant ou dos) avec pointe de fourche.
+    center_rise: float,
+    mirror: bool,
+    seam_allowance_cm: float,
+) -> PanelCAD:
+    """Construit une pièce de jambe courbée (fourche en J, hanche, entrejambe, droit-fil)."""
+    crotch_y = max(total_h - crotch_drop, 25.0)
+    knee_y = crotch_y * 0.52
+    hip_y = crotch_y + crotch_drop * 0.36
 
-    Repère local : x=0 correspond au côté extérieur (couture latérale), y=0 au bas
-    de la jambe (ourlet) et y=total_h à la ligne de taille.
-    """
-    knee_y = (total_h - crotch_drop) * 0.52
-    knee_w = (hip_w + hem_w) * 0.5
-    crotch_y = max(total_h - crotch_drop, knee_y + 5.0)
+    # Demi-largeurs réparties autour de l'axe de droit-fil (x = 0).
+    side_waist_x = -waist_w * 0.52
+    center_waist_x = waist_w * 0.48
+    side_hip_x = -hip_w * 0.54
+    center_hip_x = hip_w * 0.46
+    crotch_x = center_hip_x + crotch_ext
+    side_knee_x = -knee_w * 0.50
+    in_knee_x = knee_w * 0.50
+    side_hem_x = -hem_w * 0.50
+    in_hem_x = hem_w * 0.50
 
-    # Points ordonnés dans le sens horaire : taille -> fourche -> entrejambe -> ourlet -> côté.
-    coords = [
-        (0.0, total_h),
-        (waist_w, total_h),
-        (hip_w + crotch_ext, crotch_y),
-        (knee_w, knee_y),
-        (hem_w, 0.0),
-        (0.0, 0.0),
+    # 1. Ligne de taille (légèrement creusée devant, relevée au dos).
+    waist_pts = _quad_bezier(
+        (side_waist_x, total_h),
+        (0.0, total_h + center_rise * 0.35),
+        (center_waist_x, total_h + center_rise),
+        steps=6,
+    )
+    # 2. Couture milieu + courbe de fourche en J.
+    crotch_pts = _cubic_bezier(
+        (center_waist_x, total_h + center_rise),
+        (center_hip_x * 0.92, hip_y + (total_h - hip_y) * 0.35),
+        (center_hip_x, crotch_y + 1.2),
+        (crotch_x, crotch_y),
+        steps=14,
+    )
+    # 3. Entrejambe galbée (fourche -> genou -> ourlet).
+    inseam_upper = _quad_bezier(
+        (crotch_x, crotch_y),
+        ((crotch_x + in_knee_x) * 0.45, (crotch_y + knee_y) * 0.52),
+        (in_knee_x, knee_y),
+        steps=8,
+    )
+    inseam_lower = [(in_hem_x, 0.0)]
+    # 4. Ourlet + couture côté galbée (ourlet -> genou -> hanche -> taille).
+    side_lower = [(side_hem_x, 0.0), (side_knee_x, knee_y)]
+    side_upper = _cubic_bezier(
+        (side_knee_x, knee_y),
+        (side_hip_x * 1.03, crotch_y + (hip_y - crotch_y) * 0.25),
+        (side_hip_x, hip_y + (total_h - hip_y) * 0.35),
+        (side_waist_x, total_h),
+        steps=12,
+    )
+
+    coords = (
+        waist_pts[:-1]
+        + crotch_pts[:-1]
+        + inseam_upper[:-1]
+        + inseam_lower
+        + side_lower
+        + side_upper[:-1]
+    )
+    if mirror:
+        coords = _mirror_x(list(reversed(coords)))
+
+    seam_poly = Polygon(coords)
+    if not seam_poly.is_valid:
+        seam_poly = seam_poly.buffer(0)
+    cut_poly = apply_seam_allowance(seam_poly, seam_allowance_cm)
+
+    grainline = ((0.0, total_h * 0.08), (0.0, total_h * 0.90))
+    sign = -1.0 if mirror else 1.0
+    notches = [
+        ((sign * side_knee_x, knee_y), (sign * (side_knee_x + 1.4), knee_y)),
+        ((sign * in_knee_x, knee_y), (sign * (in_knee_x - 1.4), knee_y)),
+        ((sign * side_hip_x, crotch_y), (sign * (side_hip_x + 1.4), crotch_y)),
     ]
-    if mirror_x:
-        coords = [(-x, y) for x, y in reversed(coords)]
+    reference_lines = [
+        (
+            "Fourche",
+            (min(side_hip_x, -crotch_x) if mirror else side_hip_x, crotch_y),
+            (crotch_x * sign, crotch_y),
+        ),
+        (
+            "Genou",
+            (min(side_knee_x, in_knee_x) * sign, knee_y),
+            (max(side_knee_x, in_knee_x) * sign, knee_y),
+        ),
+    ]
+    ref_clean: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+    for label, p_a, p_b in reference_lines:
+        if p_a[0] <= p_b[0]:
+            ref_clean.append((label, p_a, p_b))
+        else:
+            ref_clean.append((label, p_b, p_a))
 
-    poly = Polygon(coords)
-    return poly if poly.is_valid else poly.buffer(0)
+    return PanelCAD(
+        name=name,
+        role=role,
+        seam_polygon=seam_poly,
+        cut_polygon=cut_poly,
+        grainline=grainline,
+        notches=notches,
+        reference_lines=ref_clean,
+    )
 
 
-def _hem_modulation(style: str, predicted_params: dict[str, float]) -> float:
-    """Convertit `low_wideness` (selon le style) en facteur multiplicatif borné [0.88, 1.12]."""
-    raw = predicted_params.get("low_wideness")
-    if raw is None:
-        return 1.0
-    if style == "wb_pants_straight":
-        # Dans wb_pants_straight, low_wideness est un ratio (~[0.4, 1.2]).
-        return _clamp(0.88 + (raw - 0.4) * 0.30, 0.88, 1.12)
-    # Dans pants_straight_sides, low_wideness est un delta en cm (~[-18, 10]).
-    return _clamp(1.0 + raw / 120.0, 0.88, 1.12)
+def build_parametric_pants_cad(
+    style: str,
+    predicted_params: dict[str, float],
+    measurements: BodyMeasurements,
+) -> dict[str, PanelCAD]:
+    """Génère les pièces CAO 2D complètes (couture, coupe, droit-fil, crans) en cm."""
+    mods = _style_modulators(style, predicted_params)
+    has_waistband = style == "wb_pants_straight"
+    wb_height_cm = 4.0 * mods["wb_scale"] if has_waistband else 0.0
+
+    total_outseam = max(measurements.outseam_cm * mods["length_factor"], 50.0)
+    leg_height = max(total_outseam - wb_height_cm, 42.0)
+    crotch_drop = _clamp(
+        measurements.crotch_depth_cm - wb_height_cm + mods["crotch_delta_cm"],
+        14.0,
+        leg_height * 0.45,
+    )
+
+    ease = measurements.ease_cm
+    wideness_f = mods["wideness_factor"]
+    hem_f = mods["hem_factor"]
+
+    waist_front = (measurements.waist_cm + ease) * 0.24
+    waist_back = (measurements.waist_cm + ease) * 0.26
+
+    min_thigh_half = (measurements.thigh_cm + ease * 0.5) * 0.5 * wideness_f
+    hip_front = max((measurements.hip_cm + ease) * 0.24 * wideness_f, min_thigh_half * 0.90)
+    hip_back = max((measurements.hip_cm + ease) * 0.26 * wideness_f, min_thigh_half * 1.08)
+
+    hem_front = max((measurements.hem_cm + ease * 0.25) * 0.47 * hem_f, 10.0)
+    hem_back = max((measurements.hem_cm + ease * 0.25) * 0.53 * hem_f, 10.0)
+
+    knee_front = (hip_front + hem_front) * 0.50
+    knee_back = (hip_back + hem_back) * 0.52
+
+    crotch_ext_front = max(hip_front * 0.18, 4.0)
+    crotch_ext_back = max(hip_back * 0.34, 7.5)
+
+    cad_panels: dict[str, PanelCAD] = {
+        "Lfront": _build_leg_panel_cad(
+            "Lfront",
+            "front",
+            waist_front,
+            hip_front,
+            knee_front,
+            hem_front,
+            leg_height,
+            crotch_drop,
+            crotch_ext_front,
+            center_rise=-1.0,
+            mirror=False,
+            seam_allowance_cm=measurements.seam_allowance_cm,
+        ),
+        "Rfront": _build_leg_panel_cad(
+            "Rfront",
+            "front",
+            waist_front,
+            hip_front,
+            knee_front,
+            hem_front,
+            leg_height,
+            crotch_drop,
+            crotch_ext_front,
+            center_rise=-1.0,
+            mirror=True,
+            seam_allowance_cm=measurements.seam_allowance_cm,
+        ),
+        "Lback": _build_leg_panel_cad(
+            "Lback",
+            "back",
+            waist_back,
+            hip_back,
+            knee_back,
+            hem_back,
+            leg_height,
+            crotch_drop,
+            crotch_ext_back,
+            center_rise=2.2,
+            mirror=False,
+            seam_allowance_cm=measurements.seam_allowance_cm,
+        ),
+        "Rback": _build_leg_panel_cad(
+            "Rback",
+            "back",
+            waist_back,
+            hip_back,
+            knee_back,
+            hem_back,
+            leg_height,
+            crotch_drop,
+            crotch_ext_back,
+            center_rise=2.2,
+            mirror=True,
+            seam_allowance_cm=measurements.seam_allowance_cm,
+        ),
+    }
+
+    if has_waistband:
+        wb_half_w = (measurements.waist_cm + ease) * 0.5
+        for wb_name in ("wb_front", "wb_back"):
+            seam_wb = Polygon(
+                [(0.0, 0.0), (wb_half_w, 0.0), (wb_half_w, wb_height_cm), (0.0, wb_height_cm)]
+            )
+            cut_wb = apply_seam_allowance(seam_wb, measurements.seam_allowance_cm)
+            cad_panels[wb_name] = PanelCAD(
+                name=wb_name,
+                role="waistband",
+                seam_polygon=seam_wb,
+                cut_polygon=cut_wb,
+                grainline=(
+                    (wb_half_w * 0.15, wb_height_cm * 0.5),
+                    (wb_half_w * 0.85, wb_height_cm * 0.5),
+                ),
+                notches=[((wb_half_w * 0.5, 0.0), (wb_half_w * 0.5, 0.6))],
+                reference_lines=[],
+            )
+
+    return cad_panels
 
 
 def build_parametric_pants_pattern(
@@ -63,74 +342,9 @@ def build_parametric_pants_pattern(
     predicted_params: dict[str, float],
     measurements: BodyMeasurements,
 ) -> dict[str, Polygon]:
-    """Génère les pièces 2D personnalisées (en cm) à partir du style et des mensurations.
-
-    Retourne toujours `Lfront`, `Rfront`, `Lback`, `Rback`, et ajoute `wb_front` et
-    `wb_back` lorsque le style prédit est `wb_pants_straight`.
-    """
-    has_waistband = style == "wb_pants_straight"
-    wb_scale = _clamp(predicted_params.get("wb_thickness", 1.0), 0.65, 1.9)
-    wb_height_cm = 4.0 * wb_scale if has_waistband else 0.0
-
-    # Conserve la longueur totale demandée par l'utilisateur (hors ou avec ceinture).
-    leg_height = max(measurements.outseam_cm - wb_height_cm, 40.0)
-    crotch_drop = _clamp(measurements.crotch_depth_cm - wb_height_cm, 12.0, leg_height * 0.45)
-
-    ease = measurements.ease_cm
-    waist_front = (measurements.waist_cm + ease) * 0.24
-    waist_back = (measurements.waist_cm + ease) * 0.26
-
-    # La cuisse garantit une largeur minimale au niveau de la fourche.
-    min_thigh_half = (measurements.thigh_cm + ease * 0.5) * 0.5
-    hip_front = max((measurements.hip_cm + ease) * 0.24, min_thigh_half * 0.92)
-    hip_back = max((measurements.hip_cm + ease) * 0.26, min_thigh_half * 1.08)
-
-    hem_factor = _hem_modulation(style, predicted_params)
-    hem_front = max((measurements.hem_cm + ease * 0.25) * 0.48 * hem_factor, 10.0)
-    hem_back = max((measurements.hem_cm + ease * 0.25) * 0.52 * hem_factor, 10.0)
-
-    crotch_ext_front = max(hip_front * 0.16, 3.5)
-    crotch_ext_back = max(hip_back * 0.28, 6.0)
-
-    panels: dict[str, Polygon] = {
-        "Lfront": _make_leg_panel(
-            waist_front, hip_front, hem_front, leg_height, crotch_drop, crotch_ext_front
-        ),
-        "Rfront": _make_leg_panel(
-            waist_front,
-            hip_front,
-            hem_front,
-            leg_height,
-            crotch_drop,
-            crotch_ext_front,
-            mirror_x=True,
-        ),
-        "Lback": _make_leg_panel(
-            waist_back, hip_back, hem_back, leg_height, crotch_drop, crotch_ext_back
-        ),
-        "Rback": _make_leg_panel(
-            waist_back,
-            hip_back,
-            hem_back,
-            leg_height,
-            crotch_drop,
-            crotch_ext_back,
-            mirror_x=True,
-        ),
-    }
-
-    if has_waistband:
-        wb_half_w = (measurements.waist_cm + ease) * 0.5
-        wb_rect = Polygon(
-            [(0.0, 0.0), (wb_half_w, 0.0), (wb_half_w, wb_height_cm), (0.0, wb_height_cm)]
-        )
-        panels["wb_front"] = wb_rect
-        panels["wb_back"] = wb_rect
-
-    return {
-        name: apply_seam_allowance(poly, measurements.seam_allowance_cm)
-        for name, poly in panels.items()
-    }
+    """Génère les polygones de coupe (avec marge de couture) pour compatibilité directe."""
+    cad = build_parametric_pants_cad(style, predicted_params, measurements)
+    return {name: panel.cut_polygon for name, panel in cad.items()}
 
 
 def summarize_pattern_panels(polygons: dict[str, Polygon]) -> dict[str, dict[str, float]]:

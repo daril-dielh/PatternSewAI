@@ -8,7 +8,11 @@ import ezdxf
 
 from src.geometry.builder import build_pattern_polygons
 from src.geometry.exporter import export_dxf, export_pdf, export_svg
-from src.geometry.parametric import build_parametric_pants_pattern, summarize_pattern_panels
+from src.geometry.parametric import (
+    build_parametric_pants_cad,
+    build_parametric_pants_pattern,
+    summarize_pattern_panels,
+)
 from src.geometry.parser import PanelSpec, PatternSpecification, load_specification
 from src.geometry.personalize import BodyMeasurements, apply_seam_allowance
 
@@ -99,3 +103,44 @@ def test_build_parametric_pants_pattern_both_styles(tmp_path: Path) -> None:
     assert summary["Lback"]["width_cm"] > summary["Lfront"]["width_cm"]
     svg_out = export_svg(with_wb, tmp_path / "parametric.svg")
     assert svg_out.is_file() and svg_out.stat().st_size > 0
+
+
+def test_parametric_cad_varies_visibly_with_ai_parameters() -> None:
+    """Vérifie que deux prédictions IA distinctes produisent des coupes distinctes."""
+    measurements = BodyMeasurements(
+        waist_cm=76.0,
+        hip_cm=98.0,
+        thigh_cm=58.0,
+        hem_cm=40.0,
+        outseam_cm=102.0,
+        inseam_cm=76.0,
+        crotch_depth_cm=26.0,
+        ease_cm=2.0,
+        seam_allowance_cm=1.0,
+    )
+    slim_cad = build_parametric_pants_cad(
+        "wb_pants_straight",
+        {
+            "length": -15.0,
+            "crotch_depth": -5.0,
+            "low_wideness": 0.4,
+            "wideness": 1.2,
+            "wb_thickness": 0.8,
+        },
+        measurements,
+    )
+    wide_cad = build_parametric_pants_cad(
+        "wb_pants_straight",
+        {
+            "length": 25.0,
+            "crotch_depth": 3.0,
+            "low_wideness": 1.2,
+            "wideness": 1.7,
+            "wb_thickness": 1.6,
+        },
+        measurements,
+    )
+    assert wide_cad["Lfront"].cut_polygon.area > slim_cad["Lfront"].cut_polygon.area
+    assert wide_cad["wb_front"].cut_polygon.area > slim_cad["wb_front"].cut_polygon.area
+    assert len(wide_cad["Lback"].notches) >= 2
+    assert wide_cad["Lfront"].cut_polygon.area > wide_cad["Lfront"].seam_polygon.area

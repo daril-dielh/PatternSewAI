@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from src.geometry.exporter import export_dxf, export_pdf, export_svg
-from src.geometry.parametric import build_parametric_pants_pattern, summarize_pattern_panels
+from src.geometry.parametric import build_parametric_pants_cad, summarize_pattern_panels
 from src.geometry.personalize import BodyMeasurements
 from src.vision.predict import predict_from_images
 
@@ -26,20 +26,37 @@ def reconstruct_pattern_pipeline(
         checkpoint_path=checkpoint_path,
         allow_fallback=allow_fallback,
     )
-    polygons = build_parametric_pants_pattern(
+    cad_panels = build_parametric_pants_cad(
         style=prediction["style"],
         predicted_params=prediction["parameters"],
         measurements=measurements,
     )
+    polygons = {name: panel.cut_polygon for name, panel in cad_panels.items()}
+    seam_polygons = {name: panel.seam_polygon for name, panel in cad_panels.items()}
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    svg_path = export_svg(polygons, output_dir / "pattern.svg")
-    pdf_path = export_pdf(polygons, output_dir / "pattern.pdf")
-    dxf_path = export_dxf(polygons, output_dir / "pattern.dxf")
+    svg_path = export_svg(
+        polygons,
+        output_dir / "pattern.svg",
+        seam_polygons=seam_polygons,
+        cad_panels=cad_panels,
+    )
+    pdf_path = export_pdf(
+        polygons,
+        output_dir / "pattern.pdf",
+        seam_polygons=seam_polygons,
+    )
+    dxf_path = export_dxf(
+        polygons,
+        output_dir / "pattern.dxf",
+        seam_polygons=seam_polygons,
+    )
 
     return {
         "prediction": prediction,
         "polygons": polygons,
+        "seam_polygons": seam_polygons,
+        "cad_panels": cad_panels,
         "panels": summarize_pattern_panels(polygons),
         "exports": {
             "svg": svg_path,
