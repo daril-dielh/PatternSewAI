@@ -51,10 +51,10 @@ def scan_datasets(
     datasets: dict[str, str] | None = None,
     seed: int = 42,
     train_ratio: float = 0.8,
-    val_ratio: float = 0.1,
+    val_ratio: float = 0.0,
     verify_files: bool = False,
 ) -> list[GarmentSample]:
-    """Parcourt les dossiers de datasets et attribue un split par ID de vêtement."""
+    """Parcourt les dossiers de datasets et attribue un split par ID (défaut : 80 % train / 20 % test)."""
     sources = datasets or DEFAULT_DATASETS
     raw_items: list[tuple[str, str, Path, Path, Path]] = []
 

@@ -1,7 +1,7 @@
 """Script d'entraînement du modèle bi-vue.
 
-Lancement (depuis la racine du projet) :
-    uv run python -m src.vision.train --epochs 15 --batch-size 16 --pretrained
+Lancement (depuis la racine du projet, sans argument requis) :
+    uv run python -m src.vision.train
 
 Sorties :
     checkpoints/dual_view_pants.pt  (poids + métadonnées de normalisation)
@@ -95,24 +95,36 @@ def build_loaders(
     batch_size: int,
     limit: int | None,
 ) -> dict[str, DataLoader]:
-    """Crée les DataLoaders train (augmenté) et val (déterministe)."""
-    loaders: dict[str, DataLoader] = {}
-    configs = (
-        ("train", True, build_train_transforms(image_size=224)),
-        ("val", False, build_eval_transforms(image_size=224)),
+    """Crée les DataLoaders train (augmenté) et évaluation (`val` sinon `test` en 80/20)."""
+    train_ds = PantsDataset(
+        index_path, root_dir, split="train", transform=build_train_transforms(image_size=224)
     )
-    for split, shuffle, transform in configs:
-        dataset = PantsDataset(index_path, root_dir, split=split, transform=transform)
-        if limit is not None:
-            dataset.samples = dataset.samples[:limit]
-        loaders[split] = DataLoader(
-            dataset,
+    eval_transform = build_eval_transforms(image_size=224)
+    eval_ds = PantsDataset(index_path, root_dir, split="val", transform=eval_transform)
+    if len(eval_ds) == 0:
+        # En découpage 80/20 (train/test sans split val), on suit la perte sur `test`.
+        eval_ds = PantsDataset(index_path, root_dir, split="test", transform=eval_transform)
+
+    if limit is not None:
+        train_ds.samples = train_ds.samples[:limit]
+        eval_ds.samples = eval_ds.samples[:limit]
+
+    return {
+        "train": DataLoader(
+            train_ds,
             batch_size=batch_size,
-            shuffle=shuffle,
+            shuffle=True,
             collate_fn=collate_batch,
             num_workers=0,  # 0 = sûr sous Windows/WSL
-        )
-    return loaders
+        ),
+        "val": DataLoader(
+            eval_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=collate_batch,
+            num_workers=0,
+        ),
+    }
 
 
 def compute_loss(
@@ -241,8 +253,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--pretrained", action="store_true", help="Poids ImageNet (téléchargement)."
+        "--no-pretrained",
+        dest="pretrained",
+        action="store_false",
+        help="Désactive les poids ImageNet pré-entraînés (activés par défaut).",
     )
+    parser.set_defaults(pretrained=True)
     parser.add_argument(
         "--limit", type=int, default=None, help="Ne garder que N exemples par split (test rapide)."
     )

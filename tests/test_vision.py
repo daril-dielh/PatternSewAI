@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,14 @@ from PIL import Image
 from src.vision.evaluate import evaluate_predictions
 from src.vision.model import DualViewPantsNet
 from src.vision.predict import predict_from_images
-from src.vision.train import PARAM_NAMES, STYLE_NAMES, collate_batch, compute_loss, train
+from src.vision.train import (
+    PARAM_NAMES,
+    STYLE_NAMES,
+    collate_batch,
+    compute_loss,
+    parse_args,
+    train,
+)
 
 
 def _write_synthetic_sample(
@@ -221,3 +229,13 @@ def test_predict_from_images_checkpoint_and_fallback(tmp_path: Path) -> None:
         assert set(pred["parameters"]) == {"length", "crotch_depth", "low_wideness"}
     else:
         assert set(pred["parameters"]) == set(PARAM_NAMES)
+
+
+def test_train_parse_args_defaults_without_cli_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'entraînement sans argument utilise les réglages complets par défaut."""
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+    args = parse_args()
+    assert args.pretrained is True
+    assert args.epochs == 15
+    assert args.patience == 4
+    assert args.batch_size == 16

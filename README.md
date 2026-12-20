@@ -43,9 +43,9 @@ Chaque sous-dossier `<garment_id>/` doit contenir :
 
 ---
 
-### Étape 3 — Générer l'index et le découpage `train` / `val` / `test`
+### Étape 3 — Générer l'index et le découpage `train` / `test` (80 % / 20 %)
 
-Cette commande scanne les deux datasets, vérifie l'intégrité des images PNG et des fichiers `specification.json` (les échantillons corrompus ou tronqués sont ignorés avec un avertissement), attribue un split déterministe par identifiant de vêtement (`80 %` train, `10 %` val, `10 %` test, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
+Cette commande scanne les deux datasets, vérifie l'intégrité des images PNG et des fichiers `specification.json` (les échantillons corrompus ou tronqués sont ignorés avec un avertissement), attribue un split déterministe par identifiant de vêtement (**80 % `train`**, **20 % `test`**, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
 
 ```bash
 uv run python -m src.data.build_index
@@ -60,25 +60,26 @@ Sortie attendue :
 
 Le modèle (`src/vision/model.py`) utilise un encodeur ResNet18 partagé pour les vues face et dos, puis prédit simultanément le style du pantalon (classification) et jusqu'à 5 paramètres géométriques (régression avec masquage des paramètres absents de ceinture).
 
-#### Option A — Vérification rapide sur un petit lot (`--limit`)
+#### Option A — Entraînement complet (aucun argument requis)
 ```bash
-uv run python -m src.vision.train --epochs 2 --batch-size 4 --limit 16
+uv run python -m src.vision.train
 ```
+*(Utilise par défaut `ResNet18` pré-entraîné ImageNet, augmentations de données, `AdamW` + scheduler cosinus, `--epochs 15`, `--patience 4`, `--batch-size 16`.)*
 
-#### Option B — Entraînement complet (recommandé : poids ImageNet, augmentations + early stopping)
+#### Option B — Test rapide sur un petit lot (`--limit`)
 ```bash
-uv run python -m src.vision.train --epochs 15 --patience 4 --batch-size 16 --pretrained
+uv run python -m src.vision.train --epochs 2 --batch-size 4 --limit 16 --no-pretrained
 ```
 
 Principales options disponibles (`src/vision/train.py`) :
 - `--index` : chemin de l'index JSON (défaut : `outputs/dataset_index.json`)
 - `--out` : chemin du checkpoint de sortie (défaut : `checkpoints/dual_view_pants.pt`)
 - `--epochs` : nombre maximal d'époques (défaut : `15`, avec `AdamW` + scheduler cosinus)
-- `--patience` : arrêt anticipé si `val_loss` ne s'améliore plus pendant N époques (défaut : `4`, `0` pour désactiver)
+- `--patience` : arrêt anticipé si la perte de validation ne s'améliore plus pendant N époques (défaut : `4`, `0` pour désactiver)
 - `--batch-size` : taille des lots (défaut : `16`)
-- `--lr` : taux d'apprentissage Adam (défaut : `1e-4`)
+- `--lr` : taux d'apprentissage AdamW (défaut : `1e-4`)
 - `--seed` : graine aléatoire (défaut : `42`)
-- `--pretrained` : télécharge et initialise le backbone avec `ResNet18_Weights.DEFAULT`
+- `--no-pretrained` : désactive les poids ImageNet (activés par défaut)
 - `--limit` : limite le nombre d'exemples par split (utile pour tester rapidement)
 
 Sortie :
