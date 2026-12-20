@@ -17,6 +17,7 @@ from typing import Any
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from src.data.dataset import PantsDataset
 from src.data.transforms import build_eval_transforms, build_train_transforms
@@ -146,13 +147,15 @@ def run_epoch(
     loader: DataLoader,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
+    desc: str = "",
 ) -> tuple[float, float]:
     """Une époque d'entraînement ou d'évaluation : retourne `(loss_moyenne, accuracy_style)`."""
     training = optimizer is not None
     model.train(training)
     total_loss, correct, count = 0.0, 0, 0
+    progress = tqdm(loader, desc=desc or ("train" if training else "eval"), leave=False, unit="lot")
     with torch.set_grad_enabled(training):
-        for batch in loader:
+        for batch in progress:
             front = batch["front"].to(device)
             back = batch["back"].to(device)
             batch_on_device = {
@@ -168,6 +171,10 @@ def run_epoch(
             total_loss += loss.item() * batch_n
             correct += int((style_logits.argmax(dim=1) == batch_on_device["style"]).sum().item())
             count += batch_n
+            progress.set_postfix(
+                loss=f"{total_loss / count:.4f}",
+                acc=f"{correct / count:.1%}",
+            )
     denom = max(count, 1)
     return total_loss / denom, correct / denom
 
@@ -210,8 +217,20 @@ def train(args: argparse.Namespace) -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, args.epochs + 1):
-        train_loss, train_acc = run_epoch(model, loaders["train"], device, optimizer)
-        val_loss, val_acc = run_epoch(model, loaders["val"], device, None)
+        train_loss, train_acc = run_epoch(
+            model,
+            loaders["train"],
+            device,
+            optimizer,
+            desc=f"Époque {epoch}/{args.epochs} [train]",
+        )
+        val_loss, val_acc = run_epoch(
+            model,
+            loaders["val"],
+            device,
+            None,
+            desc=f"Époque {epoch}/{args.epochs} [eval]",
+        )
         scheduler.step()
         print(
             f"Époque {epoch}/{args.epochs} | "
