@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
 
@@ -9,6 +10,11 @@ import matplotlib.pyplot as plt
 import streamlit as st
 from PIL import UnidentifiedImageError
 from shapely.geometry import Polygon
+
+# `streamlit run app/streamlit_app.py` ajoute `app/` à sys.path mais pas la racine du dépôt.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.geometry.personalize import BodyMeasurements
 from src.pipeline import reconstruct_pattern_pipeline
