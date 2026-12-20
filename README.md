@@ -65,15 +65,16 @@ Le modèle (`src/vision/model.py`) utilise un encodeur ResNet18 partagé pour le
 uv run python -m src.vision.train --epochs 2 --batch-size 4 --limit 16
 ```
 
-#### Option B — Entraînement complet (recommandé avec poids ImageNet)
+#### Option B — Entraînement complet (recommandé : poids ImageNet, augmentations + early stopping)
 ```bash
-uv run python -m src.vision.train --epochs 5 --batch-size 16 --pretrained
+uv run python -m src.vision.train --epochs 15 --patience 4 --batch-size 16 --pretrained
 ```
 
 Principales options disponibles (`src/vision/train.py`) :
 - `--index` : chemin de l'index JSON (défaut : `outputs/dataset_index.json`)
 - `--out` : chemin du checkpoint de sortie (défaut : `checkpoints/dual_view_pants.pt`)
-- `--epochs` : nombre d'époques (défaut : `5`)
+- `--epochs` : nombre maximal d'époques (défaut : `15`, avec `AdamW` + scheduler cosinus)
+- `--patience` : arrêt anticipé si `val_loss` ne s'améliore plus pendant N époques (défaut : `4`, `0` pour désactiver)
 - `--batch-size` : taille des lots (défaut : `16`)
 - `--lr` : taux d'apprentissage Adam (défaut : `1e-4`)
 - `--seed` : graine aléatoire (défaut : `42`)

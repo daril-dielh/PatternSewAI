@@ -16,7 +16,14 @@ from torch.utils.data import DataLoader
 from src.data.dataset import PantsDataset
 from src.data.transforms import build_eval_transforms
 from src.vision.model import DualViewPantsNet
-from src.vision.train import DEFAULT_INDEX, PARAM_NAMES, PROJECT_ROOT, collate_batch
+from src.vision.train import (
+    DEFAULT_INDEX,
+    PARAM_NAMES,
+    PROJECT_ROOT,
+    STYLE_NAMES,
+    collate_batch,
+    resolve_param_range,
+)
 
 DEFAULT_CHECKPOINT = PROJECT_ROOT / "checkpoints" / "dual_view_pants.pt"
 
@@ -65,8 +72,9 @@ def evaluate_predictions(
         raise ValueError(f"Aucun exemple trouvé pour le split '{split}' dans {index_path}.")
     loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate_batch)
 
-    ranges: dict[str, list[float]] = checkpoint["param_ranges"]
+    ranges: dict[str, Any] = checkpoint["param_ranges"]
     param_names: list[str] = checkpoint.get("param_names", PARAM_NAMES)
+    style_names: list[str] = checkpoint.get("style_names", STYLE_NAMES)
 
     correct, total = 0, 0
     abs_err_sum = {name: 0.0 for name in param_names}
@@ -80,19 +88,20 @@ def evaluate_predictions(
             correct += (pred_style == batch["style"]).sum().item()
             total += len(batch["style"])
 
-            for j, name in enumerate(param_names):
-                # On ignore les paramètres absents du style (mask == 0, ex. sans ceinture).
-                present = batch["mask"][:, j] > 0
-                if not present.any():
-                    continue
-                low, high = ranges.get(name, [0.0, 1.0])
-                span = high - low if high != low else 1.0
-                pred_units = param_pred[:, j].cpu()[present] * span + low
-                true_units = batch["targets"][:, j][present] * span + low
-                err = pred_units - true_units
-                abs_err_sum[name] += err.abs().sum().item()
-                sq_err_sum[name] += (err**2).sum().item()
-                count[name] += int(present.sum().item())
+            for i in range(len(batch["style"])):
+                true_style = style_names[int(batch["style"][i].item())]
+                for j, name in enumerate(param_names):
+                    # On ignore les paramètres absents du style (mask == 0, ex. sans ceinture).
+                    if batch["mask"][i, j] <= 0:
+                        continue
+                    low, high = resolve_param_range(ranges, true_style, name)
+                    span = high - low if high != low else 1.0
+                    pred_unit = float(param_pred[i, j].cpu().item()) * span + low
+                    true_unit = float(batch["targets"][i, j].item()) * span + low
+                    err = pred_unit - true_unit
+                    abs_err_sum[name] += abs(err)
+                    sq_err_sum[name] += err**2
+                    count[name] += 1
 
     metrics: dict[str, float] = {
         "style_accuracy": correct / max(total, 1),

@@ -11,7 +11,7 @@ from PIL import Image
 
 from src.data.transforms import build_eval_transforms
 from src.vision.evaluate import DEFAULT_CHECKPOINT, load_model
-from src.vision.train import PARAM_NAMES, STYLE_NAMES
+from src.vision.train import PARAM_NAMES, STYLE_NAMES, resolve_param_range
 
 
 def _fallback_prediction(
@@ -79,19 +79,19 @@ def predict_from_images(
 
     style_names: list[str] = checkpoint.get("style_names", STYLE_NAMES)
     param_names: list[str] = checkpoint.get("param_names", PARAM_NAMES)
-    ranges: dict[str, list[float]] = checkpoint.get("param_ranges", {})
+    ranges: dict[str, Any] = checkpoint.get("param_ranges", {})
 
     style_idx = int(probs.argmax().item())
     style = style_names[style_idx]
     confidence = float(probs[style_idx].item())
 
-    # Dé-normalisation à partir des intervalles enregistrés dans le checkpoint.
+    # Dé-normalisation par style à partir des intervalles enregistrés dans le checkpoint.
     parameters: dict[str, float] = {}
     for j, name in enumerate(param_names):
         if style == "pants_straight_sides" and name in {"wideness", "wb_thickness"}:
             # Les pantalons sans ceinture ne possèdent pas ces deux paramètres.
             continue
-        low, high = ranges.get(name, [0.0, 1.0])
+        low, high = resolve_param_range(ranges, style, name)
         span = high - low if high != low else 1.0
         parameters[name] = float(param_pred[0, j].cpu().item() * span + low)
 

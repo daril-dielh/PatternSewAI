@@ -1,7 +1,7 @@
 """Script d'entraînement du modèle bi-vue.
 
 Lancement (depuis la racine du projet) :
-    uv run python -m src.vision.train --epochs 5 --batch-size 16
+    uv run python -m src.vision.train --epochs 15 --batch-size 16 --pretrained
 
 Sorties :
     checkpoints/dual_view_pants.pt  (poids + métadonnées de normalisation)
@@ -19,7 +19,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from src.data.dataset import PantsDataset
-from src.data.transforms import build_eval_transforms
+from src.data.transforms import build_eval_transforms, build_train_transforms
 from src.vision.model import DualViewPantsNet
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -63,14 +63,30 @@ def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def param_ranges(dataset: PantsDataset) -> dict[str, list[float]]:
-    """Récupère, pour chaque paramètre, l'intervalle de valeurs utilisé pour la normalisation."""
-    ranges: dict[str, list[float]] = {}
+def param_ranges(dataset: PantsDataset) -> dict[str, dict[str, list[float]]]:
+    """Récupère les intervalles de normalisation par style puis par paramètre."""
+    ranges: dict[str, dict[str, list[float]]] = {}
     for item in dataset.samples:
         spec = json.loads((dataset.root_dir / item["specification"]).read_text(encoding="utf-8"))
+        style_map = ranges.setdefault(item["style"], {})
         for name, entry in spec.get("parameters", {}).items():
-            ranges.setdefault(name, entry["range"])
+            style_map.setdefault(name, entry["range"])
     return ranges
+
+
+def resolve_param_range(
+    ranges: dict[str, Any],
+    style: str,
+    param_name: str,
+) -> list[float]:
+    """Lit l'intervalle `[low, high]` (compatible format par style et ancien format plat)."""
+    style_entry = ranges.get(style)
+    if isinstance(style_entry, dict) and param_name in style_entry:
+        return style_entry[param_name]
+    flat_entry = ranges.get(param_name)
+    if isinstance(flat_entry, list) and len(flat_entry) == 2:
+        return flat_entry
+    return [0.0, 1.0]
 
 
 def build_loaders(
@@ -79,10 +95,13 @@ def build_loaders(
     batch_size: int,
     limit: int | None,
 ) -> dict[str, DataLoader]:
-    """Crée les DataLoaders train et val. `limit` réduit le nombre d'exemples (test rapide)."""
-    transform = build_eval_transforms(image_size=224)
+    """Crée les DataLoaders train (augmenté) et val (déterministe)."""
     loaders: dict[str, DataLoader] = {}
-    for split, shuffle in (("train", True), ("val", False)):
+    configs = (
+        ("train", True, build_train_transforms(image_size=224)),
+        ("val", False, build_eval_transforms(image_size=224)),
+    )
+    for split, shuffle, transform in configs:
         dataset = PantsDataset(index_path, root_dir, split=split, transform=transform)
         if limit is not None:
             dataset.samples = dataset.samples[:limit]
@@ -115,11 +134,11 @@ def run_epoch(
     loader: DataLoader,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
-) -> float:
-    """Une époque d'entraînement (si optimizer fourni) ou d'évaluation de perte (sinon)."""
+) -> tuple[float, float]:
+    """Une époque d'entraînement ou d'évaluation : retourne `(loss_moyenne, accuracy_style)`."""
     training = optimizer is not None
     model.train(training)
-    total, count = 0.0, 0
+    total_loss, correct, count = 0.0, 0, 0
     with torch.set_grad_enabled(training):
         for batch in loader:
             front = batch["front"].to(device)
@@ -133,13 +152,16 @@ def run_epoch(
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
-            total += loss.item() * len(batch["style"])
-            count += len(batch["style"])
-    return total / max(count, 1)
+            batch_n = len(batch["style"])
+            total_loss += loss.item() * batch_n
+            correct += int((style_logits.argmax(dim=1) == batch_on_device["style"]).sum().item())
+            count += batch_n
+    denom = max(count, 1)
+    return total_loss / denom, correct / denom
 
 
 def train(args: argparse.Namespace) -> None:
-    """Boucle d'entraînement, suivi de la perte de validation et sauvegarde du meilleur modèle."""
+    """Boucle complète avec AdamW, scheduler cosinus, early stopping et sauvegarde du meilleur modèle."""
     if not args.index.is_file():
         raise FileNotFoundError(
             f"Index introuvable : {args.index}. "
@@ -167,17 +189,27 @@ def train(args: argparse.Namespace) -> None:
     model = DualViewPantsNet(
         num_styles=len(STYLE_NAMES), num_params=len(PARAM_NAMES), pretrained=args.pretrained
     ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1))
 
     best_val = float("inf")
+    epochs_no_improve = 0
+    patience = getattr(args, "patience", 4)
     args.out.parent.mkdir(parents=True, exist_ok=True)
+
     for epoch in range(1, args.epochs + 1):
-        train_loss = run_epoch(model, loaders["train"], device, optimizer)
-        val_loss = run_epoch(model, loaders["val"], device, None)
-        print(f"Époque {epoch}/{args.epochs} | train={train_loss:.4f} | val={val_loss:.4f}")
+        train_loss, train_acc = run_epoch(model, loaders["train"], device, optimizer)
+        val_loss, val_acc = run_epoch(model, loaders["val"], device, None)
+        scheduler.step()
+        print(
+            f"Époque {epoch}/{args.epochs} | "
+            f"train_loss={train_loss:.4f} train_acc={train_acc:.1%} | "
+            f"val_loss={val_loss:.4f} val_acc={val_acc:.1%}"
+        )
 
         if val_loss < best_val:
             best_val = val_loss
+            epochs_no_improve = 0
             torch.save(
                 {
                     "model_state": model.state_dict(),
@@ -186,10 +218,16 @@ def train(args: argparse.Namespace) -> None:
                     "param_ranges": ranges,
                     "epoch": epoch,
                     "val_loss": val_loss,
+                    "val_acc": val_acc,
                 },
                 args.out,
             )
             print(f"  -> meilleur modèle sauvegardé : {args.out}")
+        else:
+            epochs_no_improve += 1
+            if patience > 0 and epochs_no_improve >= patience:
+                print(f"Arrêt anticipé (early stopping) après {epoch} époques sans amélioration.")
+                break
 
 
 def parse_args() -> argparse.Namespace:
@@ -197,7 +235,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Entraîne le modèle bi-vue PatternSewAI.")
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--patience", type=int, default=4, help="Early stopping (0 = désactivé).")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
