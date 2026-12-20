@@ -11,6 +11,7 @@ from src.geometry.exporter import export_dxf, export_pdf, export_svg
 from src.geometry.parametric import (
     build_parametric_pants_cad,
     build_parametric_pants_pattern,
+    classify_garment_length,
     summarize_pattern_panels,
 )
 from src.geometry.parser import PanelSpec, PatternSpecification, load_specification
@@ -144,3 +145,34 @@ def test_parametric_cad_varies_visibly_with_ai_parameters() -> None:
     assert wide_cad["wb_front"].cut_polygon.area > slim_cad["wb_front"].cut_polygon.area
     assert len(wide_cad["Lback"].notches) >= 2
     assert wide_cad["Lfront"].cut_polygon.area > wide_cad["Lfront"].seam_polygon.area
+
+
+def test_short_vs_trouser_distinct_geometry() -> None:
+    """Vérifie qu'un short prédit produit un patron court distinct d'un pantalon long."""
+    measurements = BodyMeasurements(
+        waist_cm=76.0,
+        hip_cm=98.0,
+        thigh_cm=58.0,
+        hem_cm=40.0,
+        outseam_cm=102.0,
+        inseam_cm=76.0,
+        crotch_depth_cm=26.0,
+        ease_cm=2.0,
+        seam_allowance_cm=1.0,
+    )
+    short_params = {"length": -18.0, "crotch_depth": 0.0, "low_wideness": 0.0}
+    long_params = {"length": 42.0, "crotch_depth": 0.0, "low_wideness": 0.0}
+
+    assert classify_garment_length(short_params) == "short"
+    assert classify_garment_length(long_params) == "pantalon"
+
+    short_cad = build_parametric_pants_cad("pants_straight_sides", short_params, measurements)
+    long_cad = build_parametric_pants_cad("pants_straight_sides", long_params, measurements)
+
+    short_h = short_cad["Lfront"].cut_polygon.bounds[3] - short_cad["Lfront"].cut_polygon.bounds[1]
+    long_h = long_cad["Lfront"].cut_polygon.bounds[3] - long_cad["Lfront"].cut_polygon.bounds[1]
+
+    assert short_h < 45.0
+    assert long_h > 95.0
+    assert all(label != "Genou" for label, _, _ in short_cad["Lfront"].reference_lines)
+    assert any(label == "Genou" for label, _, _ in long_cad["Lfront"].reference_lines)

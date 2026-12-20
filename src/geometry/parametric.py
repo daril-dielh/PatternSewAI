@@ -1,4 +1,4 @@
-"""Génération paramétrique de pièces de patron 2D (pantalon) avec courbes de patronage."""
+"""Génération paramétrique de pièces de patron 2D (short, bermuda, pantalon) avec courbes CAO."""
 
 from __future__ import annotations
 
@@ -25,6 +25,18 @@ class PanelCAD:
 def _clamp(value: float, low: float, high: float) -> float:
     """Borne une valeur flottante dans [low, high]."""
     return max(low, min(high, value))
+
+
+def classify_garment_length(predicted_params: dict[str, float]) -> str:
+    """Classe la coupe selon le paramètre `length` (short, bermuda ou pantalon)."""
+    raw_len = predicted_params.get("length")
+    if raw_len is None:
+        return "pantalon"
+    if raw_len < -5.0:
+        return "short"
+    if raw_len < 18.0:
+        return "bermuda"
+    return "pantalon"
 
 
 def _quad_bezier(
@@ -68,9 +80,16 @@ def _mirror_x(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
 
 
 def _style_modulators(style: str, predicted_params: dict[str, float]) -> dict[str, float]:
-    """Traduit les 5 paramètres prédits par l'IA en facteurs géométriques bornés."""
+    """Traduit les 5 paramètres prédits par l'IA en facteurs géométriques réalistes.
+
+    Dans les datasets, `length` (~[-20, 45]) correspond à une hauteur de pièce
+    d'environ `55 + length` cm (short ~35 cm, bermuda ~55-70 cm, pantalon ~95-105 cm).
+    """
     raw_len = predicted_params.get("length")
-    length_factor = _clamp(1.0 + raw_len / 280.0, 0.90, 1.10) if raw_len is not None else 1.0
+    if raw_len is not None:
+        length_ratio = _clamp((55.0 + raw_len) / 98.0, 0.30, 1.08)
+    else:
+        length_ratio = 1.0
 
     raw_crotch = predicted_params.get("crotch_depth")
     crotch_delta_cm = _clamp(raw_crotch * 0.45, -3.5, 3.5) if raw_crotch is not None else 0.0
@@ -93,7 +112,7 @@ def _style_modulators(style: str, predicted_params: dict[str, float]) -> dict[st
     wb_scale = _clamp(raw_wb, 0.65, 1.90) if raw_wb is not None else 1.0
 
     return {
-        "length_factor": length_factor,
+        "length_ratio": length_ratio,
         "crotch_delta_cm": crotch_delta_cm,
         "wideness_factor": wideness_factor,
         "hem_factor": hem_factor,
@@ -114,13 +133,13 @@ def _build_leg_panel_cad(
     center_rise: float,
     mirror: bool,
     seam_allowance_cm: float,
+    has_knee: bool,
 ) -> PanelCAD:
-    """Construit une pièce de jambe courbée (fourche en J, hanche, entrejambe, droit-fil)."""
-    crotch_y = max(total_h - crotch_drop, 25.0)
-    knee_y = crotch_y * 0.52
+    """Construit une pièce de jambe courbée (short sans genou ou pantalon avec genou)."""
+    crotch_y = max(total_h - crotch_drop, 5.0)
     hip_y = crotch_y + crotch_drop * 0.36
+    knee_y = crotch_y * 0.52
 
-    # Demi-largeurs réparties autour de l'axe de droit-fil (x = 0).
     side_waist_x = -waist_w * 0.52
     center_waist_x = waist_w * 0.48
     side_hip_x = -hip_w * 0.54
@@ -131,14 +150,12 @@ def _build_leg_panel_cad(
     side_hem_x = -hem_w * 0.50
     in_hem_x = hem_w * 0.50
 
-    # 1. Ligne de taille (légèrement creusée devant, relevée au dos).
     waist_pts = _quad_bezier(
         (side_waist_x, total_h),
         (0.0, total_h + center_rise * 0.35),
         (center_waist_x, total_h + center_rise),
         steps=6,
     )
-    # 2. Couture milieu + courbe de fourche en J.
     crotch_pts = _cubic_bezier(
         (center_waist_x, total_h + center_rise),
         (center_hip_x * 0.92, hip_y + (total_h - hip_y) * 0.35),
@@ -146,32 +163,36 @@ def _build_leg_panel_cad(
         (crotch_x, crotch_y),
         steps=14,
     )
-    # 3. Entrejambe galbée (fourche -> genou -> ourlet).
-    inseam_upper = _quad_bezier(
-        (crotch_x, crotch_y),
-        ((crotch_x + in_knee_x) * 0.45, (crotch_y + knee_y) * 0.52),
-        (in_knee_x, knee_y),
-        steps=8,
-    )
-    inseam_lower = [(in_hem_x, 0.0)]
-    # 4. Ourlet + couture côté galbée (ourlet -> genou -> hanche -> taille).
-    side_lower = [(side_hem_x, 0.0), (side_knee_x, knee_y)]
+
+    if has_knee:
+        inseam_pts = _quad_bezier(
+            (crotch_x, crotch_y),
+            ((crotch_x + in_knee_x) * 0.45, (crotch_y + knee_y) * 0.52),
+            (in_knee_x, knee_y),
+            steps=8,
+        ) + [(in_hem_x, 0.0)]
+        side_lower = [(side_hem_x, 0.0), (side_knee_x, knee_y)]
+        side_upper_start = (side_knee_x, knee_y)
+    else:
+        # Short / bermuda court : entrejambe directe galbée de la fourche à l'ourlet cuisse.
+        inseam_pts = _quad_bezier(
+            (crotch_x, crotch_y),
+            ((crotch_x + in_hem_x) * 0.48, crotch_y * 0.50),
+            (in_hem_x, 0.0),
+            steps=8,
+        )
+        side_lower = [(side_hem_x, 0.0)]
+        side_upper_start = (side_hem_x, 0.0)
+
     side_upper = _cubic_bezier(
-        (side_knee_x, knee_y),
+        side_upper_start,
         (side_hip_x * 1.03, crotch_y + (hip_y - crotch_y) * 0.25),
         (side_hip_x, hip_y + (total_h - hip_y) * 0.35),
         (side_waist_x, total_h),
         steps=12,
     )
 
-    coords = (
-        waist_pts[:-1]
-        + crotch_pts[:-1]
-        + inseam_upper[:-1]
-        + inseam_lower
-        + side_lower
-        + side_upper[:-1]
-    )
+    coords = waist_pts[:-1] + crotch_pts[:-1] + inseam_pts[:-1] + side_lower + side_upper[:-1]
     if mirror:
         coords = _mirror_x(list(reversed(coords)))
 
@@ -180,27 +201,33 @@ def _build_leg_panel_cad(
         seam_poly = seam_poly.buffer(0)
     cut_poly = apply_seam_allowance(seam_poly, seam_allowance_cm)
 
-    grainline = ((0.0, total_h * 0.08), (0.0, total_h * 0.90))
+    grainline = ((0.0, total_h * 0.10), (0.0, total_h * 0.88))
     sign = -1.0 if mirror else 1.0
-    notches = [
-        ((sign * side_knee_x, knee_y), (sign * (side_knee_x + 1.4), knee_y)),
-        ((sign * in_knee_x, knee_y), (sign * (in_knee_x - 1.4), knee_y)),
-        ((sign * side_hip_x, crotch_y), (sign * (side_hip_x + 1.4), crotch_y)),
-    ]
-    reference_lines = [
+    notches = [((sign * side_hip_x, crotch_y), (sign * (side_hip_x + 1.4), crotch_y))]
+    raw_refs: list[tuple[str, tuple[float, float], tuple[float, float]]] = [
         (
             "Fourche",
             (min(side_hip_x, -crotch_x) if mirror else side_hip_x, crotch_y),
             (crotch_x * sign, crotch_y),
         ),
-        (
-            "Genou",
-            (min(side_knee_x, in_knee_x) * sign, knee_y),
-            (max(side_knee_x, in_knee_x) * sign, knee_y),
-        ),
     ]
+    if has_knee:
+        notches.extend(
+            [
+                ((sign * side_knee_x, knee_y), (sign * (side_knee_x + 1.4), knee_y)),
+                ((sign * in_knee_x, knee_y), (sign * (in_knee_x - 1.4), knee_y)),
+            ]
+        )
+        raw_refs.append(
+            (
+                "Genou",
+                (min(side_knee_x, in_knee_x) * sign, knee_y),
+                (max(side_knee_x, in_knee_x) * sign, knee_y),
+            )
+        )
+
     ref_clean: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
-    for label, p_a, p_b in reference_lines:
+    for label, p_a, p_b in raw_refs:
         if p_a[0] <= p_b[0]:
             ref_clean.append((label, p_a, p_b))
         else:
@@ -222,18 +249,20 @@ def build_parametric_pants_cad(
     predicted_params: dict[str, float],
     measurements: BodyMeasurements,
 ) -> dict[str, PanelCAD]:
-    """Génère les pièces CAO 2D complètes (couture, coupe, droit-fil, crans) en cm."""
+    """Génère les pièces CAO 2D adaptées à la longueur détectée (short, bermuda, pantalon)."""
     mods = _style_modulators(style, predicted_params)
     has_waistband = style == "wb_pants_straight"
     wb_height_cm = 4.0 * mods["wb_scale"] if has_waistband else 0.0
 
-    total_outseam = max(measurements.outseam_cm * mods["length_factor"], 50.0)
-    leg_height = max(total_outseam - wb_height_cm, 42.0)
+    total_outseam = max(measurements.outseam_cm * mods["length_ratio"], 28.0)
+    leg_height = max(total_outseam - wb_height_cm, 24.0)
     crotch_drop = _clamp(
         measurements.crotch_depth_cm - wb_height_cm + mods["crotch_delta_cm"],
         14.0,
-        leg_height * 0.45,
+        max(leg_height - 5.0, 14.0),
     )
+    inseam_len = leg_height - crotch_drop
+    has_knee = inseam_len >= 22.0
 
     ease = measurements.ease_cm
     wideness_f = mods["wideness_factor"]
@@ -246,8 +275,13 @@ def build_parametric_pants_cad(
     hip_front = max((measurements.hip_cm + ease) * 0.24 * wideness_f, min_thigh_half * 0.90)
     hip_back = max((measurements.hip_cm + ease) * 0.26 * wideness_f, min_thigh_half * 1.08)
 
-    hem_front = max((measurements.hem_cm + ease * 0.25) * 0.47 * hem_f, 10.0)
-    hem_back = max((measurements.hem_cm + ease * 0.25) * 0.53 * hem_f, 10.0)
+    # Pour un short (coupe au-dessus du genou), le bas suit la cuisse plutôt que la cheville.
+    ankle_weight = _clamp((mods["length_ratio"] - 0.35) / 0.55, 0.0, 1.0)
+    target_hem_circ = (1.0 - ankle_weight) * measurements.thigh_cm + ankle_weight * (
+        measurements.hem_cm
+    )
+    hem_front = max((target_hem_circ + ease * 0.25) * 0.47 * hem_f, 10.0)
+    hem_back = max((target_hem_circ + ease * 0.25) * 0.53 * hem_f, 10.0)
 
     knee_front = (hip_front + hem_front) * 0.50
     knee_back = (hip_back + hem_back) * 0.52
@@ -269,6 +303,7 @@ def build_parametric_pants_cad(
             center_rise=-1.0,
             mirror=False,
             seam_allowance_cm=measurements.seam_allowance_cm,
+            has_knee=has_knee,
         ),
         "Rfront": _build_leg_panel_cad(
             "Rfront",
@@ -283,6 +318,7 @@ def build_parametric_pants_cad(
             center_rise=-1.0,
             mirror=True,
             seam_allowance_cm=measurements.seam_allowance_cm,
+            has_knee=has_knee,
         ),
         "Lback": _build_leg_panel_cad(
             "Lback",
@@ -297,6 +333,7 @@ def build_parametric_pants_cad(
             center_rise=2.2,
             mirror=False,
             seam_allowance_cm=measurements.seam_allowance_cm,
+            has_knee=has_knee,
         ),
         "Rback": _build_leg_panel_cad(
             "Rback",
@@ -311,6 +348,7 @@ def build_parametric_pants_cad(
             center_rise=2.2,
             mirror=True,
             seam_allowance_cm=measurements.seam_allowance_cm,
+            has_knee=has_knee,
         ),
     }
 
