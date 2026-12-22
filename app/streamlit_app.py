@@ -141,7 +141,13 @@ with st.sidebar:
     hip = st.number_input("Tour de bassin", min_value=60.0, max_value=180.0, value=98.0)
     thigh = st.number_input("Tour de cuisse", min_value=30.0, max_value=100.0, value=58.0)
     hem = st.number_input("Tour de bas", min_value=20.0, max_value=90.0, value=40.0)
-    outseam = st.number_input("Longueur latérale", min_value=60.0, max_value=140.0, value=102.0)
+    outseam = st.number_input(
+        "Longueur latérale jambe entière",
+        min_value=60.0,
+        max_value=140.0,
+        value=102.0,
+        help="Longueur totale de référence (adaptée automatiquement si l'IA détecte un short ou bermuda).",
+    )
     inseam = st.number_input("Entrejambe", min_value=45.0, max_value=110.0, value=76.0)
     crotch = st.number_input("Hauteur de fourche", min_value=15.0, max_value=45.0, value=26.0)
 
@@ -204,8 +210,12 @@ if st.button("Générer le patron", type="primary", use_container_width=True):
                 st.error(f"Impossible de lire les images importées : {exc}")
             else:
                 pred = result["prediction"]
+                cut_label = pred.get("cut_category", "pantalon").capitalize()
+                belt_label = (
+                    "avec ceinture" if pred["style"] == "wb_pants_straight" else "sans ceinture"
+                )
                 k1, k2, k3 = st.columns(3)
-                k1.metric("Style détecté", pred["style"])
+                k1.metric("Coupe détectée", f"{cut_label} ({belt_label})")
                 k2.metric("Confiance modèle", f"{pred['confidence']:.1%}")
                 k3.metric("Pièces générées", f"{len(result['panels'])}")
 

@@ -10,6 +10,7 @@ import torch
 from PIL import Image
 
 from src.data.transforms import build_eval_transforms
+from src.geometry.parametric import classify_garment_length
 from src.vision.evaluate import DEFAULT_CHECKPOINT, load_model
 from src.vision.train import PARAM_NAMES, STYLE_NAMES, resolve_param_range
 
@@ -22,6 +23,7 @@ def _fallback_prediction(
     """Retourne une prédiction de repli explicite si aucun checkpoint n'est disponible."""
     return {
         "style": "pants_straight_sides",
+        "cut_category": "pantalon",
         "confidence": 0.0,
         "parameters": {
             "length": 0.9,
@@ -97,6 +99,7 @@ def predict_from_images(
 
     return {
         "style": style,
+        "cut_category": classify_garment_length(parameters),
         "confidence": confidence,
         "parameters": parameters,
         "mode": "model",
