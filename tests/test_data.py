@@ -24,9 +24,11 @@ def test_scan_datasets_has_no_split_leakage() -> None:
     assert all(len(splits) == 1 for splits in splits_by_id.values())
     if len(samples) >= 10:
         n_train = sum(1 for s in samples if s.split == "train")
+        n_val = sum(1 for s in samples if s.split == "val")
         n_test = sum(1 for s in samples if s.split == "test")
-        assert n_train == int(len(samples) * 0.8)
-        assert n_train + n_test == len(samples)
+        assert n_train == int(len(samples) * 0.7)
+        assert n_val == int(len(samples) * 0.1)
+        assert n_train + n_val + n_test == len(samples)
 
 
 def test_scan_datasets_skips_corrupted_images_when_verified(tmp_path: Path) -> None:

@@ -239,3 +239,62 @@ def test_train_parse_args_defaults_without_cli_values(monkeypatch: pytest.Monkey
     assert args.epochs == 15
     assert args.patience == 4
     assert args.batch_size == 16
+    assert args.report_dir.name == "outputs"
+
+
+def test_train_saves_curves_history_and_test_metrics(tmp_path: Path) -> None:
+    """Vérifie que l'entraînement génère l'historique, les courbes PNG et les métriques test."""
+    params_no_wb = {
+        "length": {"value": 0.9, "range": [0.8, 1.0]},
+        "crotch_depth": {"value": 0.5, "range": [0.4, 0.6]},
+        "low_wideness": {"value": 0.1, "range": [0.0, 0.2]},
+    }
+    params_with_wb = {
+        "length": {"value": 1.0, "range": [0.8, 1.0]},
+        "crotch_depth": {"value": 0.4, "range": [0.4, 0.6]},
+        "low_wideness": {"value": 0.2, "range": [0.0, 0.2]},
+        "wideness": {"value": 1.2, "range": [1.0, 1.4]},
+        "wb_thickness": {"value": 0.05, "range": [0.0, 0.1]},
+    }
+    records = [
+        _write_synthetic_sample(tmp_path, "tr_1", "pants_straight_sides", "train", params_no_wb),
+        _write_synthetic_sample(tmp_path, "tr_2", "wb_pants_straight", "train", params_with_wb),
+        _write_synthetic_sample(tmp_path, "va_1", "pants_straight_sides", "val", params_no_wb),
+        _write_synthetic_sample(tmp_path, "te_1", "wb_pants_straight", "test", params_with_wb),
+    ]
+    index_path = tmp_path / "dataset_index.json"
+    index_path.write_text(json.dumps(records), encoding="utf-8")
+
+    ckpt_path = tmp_path / "checkpoints" / "model.pt"
+    report_dir = tmp_path / "reports"
+    args = argparse.Namespace(
+        index=index_path,
+        out=ckpt_path,
+        report_dir=report_dir,
+        root_dir=tmp_path,
+        epochs=2,
+        patience=2,
+        batch_size=2,
+        lr=1e-4,
+        seed=42,
+        pretrained=False,
+        limit=None,
+    )
+    train(args)
+
+    history_path = report_dir / "training_history.json"
+    curves_path = report_dir / "learning_curves.png"
+    test_metrics_path = report_dir / "test_metrics.json"
+    assert ckpt_path.is_file()
+    assert history_path.is_file()
+    assert curves_path.is_file() and curves_path.stat().st_size > 0
+    assert test_metrics_path.is_file()
+
+    history_data = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(history_data["history"]) == 2
+    assert 1 <= history_data["best_epoch"] <= 2
+
+    test_data = json.loads(test_metrics_path.read_text(encoding="utf-8"))
+    assert test_data["split"] == "test"
+    assert "style_accuracy" in test_data["metrics"]
+    assert test_data["metrics"]["n_samples"] == 1.0

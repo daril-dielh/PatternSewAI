@@ -60,6 +60,9 @@ def predict_from_images(
     ckpt = checkpoint_path or DEFAULT_CHECKPOINT
     if not ckpt.is_file():
         if allow_fallback:
+            for path in (front_path, back_path):
+                with Image.open(path) as img:
+                    img.load()
             return _fallback_prediction(front_path, back_path, ckpt)
         raise FileNotFoundError(
             f"Checkpoint introuvable : {ckpt}. "

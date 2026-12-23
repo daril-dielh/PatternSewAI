@@ -197,13 +197,14 @@ if st.button("Générer le patron", type="primary", use_container_width=True):
             back_path.write_bytes(back_file.getvalue())
 
             try:
-                result = reconstruct_pattern_pipeline(
-                    front_path=front_path,
-                    back_path=back_path,
-                    measurements=measurements,
-                    output_dir=work_dir / "exports",
-                    allow_fallback=allow_fallback,
-                )
+                with st.spinner("Analyse des photos et génération du patron 2D..."):
+                    result = reconstruct_pattern_pipeline(
+                        front_path=front_path,
+                        back_path=back_path,
+                        measurements=measurements,
+                        output_dir=work_dir / "exports",
+                        allow_fallback=allow_fallback,
+                    )
             except FileNotFoundError as exc:
                 st.error(str(exc))
             except (UnidentifiedImageError, OSError, ValueError) as exc:

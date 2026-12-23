@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from src.data.dataset import PantsDataset
 from src.data.transforms import build_eval_transforms
@@ -82,7 +83,7 @@ def evaluate_predictions(
     count = {name: 0 for name in param_names}
 
     with torch.no_grad():
-        for batch in loader:
+        for batch in tqdm(loader, desc=f"Évaluation [{split}]", unit="lot", leave=False):
             style_logits, param_pred = model(batch["front"].to(device), batch["back"].to(device))
             pred_style = style_logits.argmax(dim=1).cpu()
             correct += (pred_style == batch["style"]).sum().item()

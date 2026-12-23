@@ -4,7 +4,10 @@ Lancement (depuis la racine du projet, sans argument requis) :
     uv run python -m src.vision.train
 
 Sorties :
-    checkpoints/dual_view_pants.pt  (poids + métadonnées de normalisation)
+    checkpoints/dual_view_pants.pt   (poids + métadonnées de normalisation)
+    outputs/training_history.json    (historique par époque train/val)
+    outputs/learning_curves.png      (courbes de perte et d'exactitude)
+    outputs/test_metrics.json        (métriques finales sur le split test)
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from src.vision.model import DualViewPantsNet
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_INDEX = PROJECT_ROOT / "outputs" / "dataset_index.json"
 DEFAULT_OUT = PROJECT_ROOT / "checkpoints" / "dual_view_pants.pt"
+DEFAULT_REPORT_DIR = PROJECT_ROOT / "outputs"
 
 # Ordre fixe des paramètres = sortie de la tête `param_head` (5 valeurs).
 PARAM_NAMES: list[str] = ["length", "crotch_depth", "low_wideness", "wideness", "wb_thickness"]
@@ -67,7 +71,12 @@ def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
 def param_ranges(dataset: PantsDataset) -> dict[str, dict[str, list[float]]]:
     """Récupère les intervalles de normalisation par style puis par paramètre."""
     ranges: dict[str, dict[str, list[float]]] = {}
-    for item in dataset.samples:
+    for item in tqdm(
+        dataset.samples,
+        desc="Lecture des plages de paramètres",
+        unit="spec",
+        leave=False,
+    ):
         spec = json.loads((dataset.root_dir / item["specification"]).read_text(encoding="utf-8"))
         style_map = ranges.setdefault(item["style"], {})
         for name, entry in spec.get("parameters", {}).items():
@@ -96,19 +105,16 @@ def build_loaders(
     batch_size: int,
     limit: int | None,
 ) -> dict[str, DataLoader]:
-    """Crée les DataLoaders train (augmenté) et évaluation (`val` sinon `test` en 80/20)."""
+    """Crée les DataLoaders strictement séparés pour `train` (augmenté) et `val`."""
     train_ds = PantsDataset(
         index_path, root_dir, split="train", transform=build_train_transforms(image_size=224)
     )
     eval_transform = build_eval_transforms(image_size=224)
-    eval_ds = PantsDataset(index_path, root_dir, split="val", transform=eval_transform)
-    if len(eval_ds) == 0:
-        # En découpage 80/20 (train/test sans split val), on suit la perte sur `test`.
-        eval_ds = PantsDataset(index_path, root_dir, split="test", transform=eval_transform)
+    val_ds = PantsDataset(index_path, root_dir, split="val", transform=eval_transform)
 
     if limit is not None:
         train_ds.samples = train_ds.samples[:limit]
-        eval_ds.samples = eval_ds.samples[:limit]
+        val_ds.samples = val_ds.samples[:limit]
 
     return {
         "train": DataLoader(
@@ -119,13 +125,63 @@ def build_loaders(
             num_workers=0,  # 0 = sûr sous Windows/WSL
         ),
         "val": DataLoader(
-            eval_ds,
+            val_ds,
             batch_size=batch_size,
             shuffle=False,
             collate_fn=collate_batch,
             num_workers=0,
         ),
     }
+
+
+def save_learning_curves(
+    history: list[dict[str, float | int]],
+    best_epoch: int,
+    output_path: Path,
+) -> Path:
+    """Enregistre les courbes de perte et d'exactitude (train vs val) en PNG."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    epochs = [int(row["epoch"]) for row in history]
+    train_losses = [float(row["train_loss"]) for row in history]
+    val_losses = [float(row["val_loss"]) for row in history]
+    train_accs = [float(row["train_acc"]) * 100.0 for row in history]
+    val_accs = [float(row["val_acc"]) * 100.0 for row in history]
+
+    fig, (ax_loss, ax_acc) = plt.subplots(1, 2, figsize=(12, 4.8), facecolor="#ffffff")
+
+    ax_loss.plot(epochs, train_losses, marker="o", label="Train loss")
+    ax_loss.plot(epochs, val_losses, marker="s", label="Val loss")
+    ax_loss.axvline(
+        best_epoch, color="#6b7280", linestyle="--", linewidth=1.2, label=f"Best ({best_epoch})"
+    )
+    ax_loss.set_title("Évolution de la perte")
+    ax_loss.set_xlabel("Époque")
+    ax_loss.set_ylabel("Perte totale")
+    ax_loss.grid(True, linestyle="--", alpha=0.35)
+    ax_loss.legend()
+
+    ax_acc.plot(epochs, train_accs, marker="o", label="Train acc")
+    ax_acc.plot(epochs, val_accs, marker="s", label="Val acc")
+    ax_acc.axvline(
+        best_epoch, color="#6b7280", linestyle="--", linewidth=1.2, label=f"Best ({best_epoch})"
+    )
+    ax_acc.set_title("Exactitude du style")
+    ax_acc.set_xlabel("Époque")
+    ax_acc.set_ylabel("Exactitude (%)")
+    ax_acc.set_ylim(0, 105)
+    ax_acc.grid(True, linestyle="--", alpha=0.35)
+    ax_acc.legend()
+
+    fig.suptitle("PatternSewAI — Courbes d'apprentissage (DualViewPantsNet)")
+    fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+    return output_path
 
 
 def compute_loss(
@@ -198,7 +254,8 @@ def train(args: argparse.Namespace) -> None:
     if n_train == 0 or n_val == 0:
         raise ValueError(
             f"Splits insuffisants dans {args.index} (train={n_train}, val={n_val}). "
-            "Vérifiez que les datasets sont présents avant de générer l'index."
+            "Le split `val` doit être distinct de `test` : régénérez l'index avec "
+            "`uv run python -m src.data.build_index` (70/10/20)."
         )
     print(f"Exemples : train={n_train} val={n_val}")
 
@@ -212,11 +269,16 @@ def train(args: argparse.Namespace) -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1))
 
     best_val = float("inf")
+    best_epoch = 0
     epochs_no_improve = 0
     patience = getattr(args, "patience", 4)
+    report_dir: Path = getattr(args, "report_dir", DEFAULT_REPORT_DIR)
+    history: list[dict[str, float | int]] = []
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, args.epochs + 1):
+        current_lr = float(optimizer.param_groups[0]["lr"])
         train_loss, train_acc = run_epoch(
             model,
             loaders["train"],
@@ -229,9 +291,19 @@ def train(args: argparse.Namespace) -> None:
             loaders["val"],
             device,
             None,
-            desc=f"Époque {epoch}/{args.epochs} [eval]",
+            desc=f"Époque {epoch}/{args.epochs} [val]",
         )
         scheduler.step()
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "train_acc": train_acc,
+                "val_acc": val_acc,
+                "lr": current_lr,
+            }
+        )
         print(
             f"Époque {epoch}/{args.epochs} | "
             f"train_loss={train_loss:.4f} train_acc={train_acc:.1%} | "
@@ -240,6 +312,7 @@ def train(args: argparse.Namespace) -> None:
 
         if val_loss < best_val:
             best_val = val_loss
+            best_epoch = epoch
             epochs_no_improve = 0
             torch.save(
                 {
@@ -260,12 +333,52 @@ def train(args: argparse.Namespace) -> None:
                 print(f"Arrêt anticipé (early stopping) après {epoch} époques sans amélioration.")
                 break
 
+    history_path = report_dir / "training_history.json"
+    history_payload: dict[str, Any] = {
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val,
+        "n_train": n_train,
+        "n_val": n_val,
+        "history": history,
+    }
+    history_path.write_text(json.dumps(history_payload, indent=2), encoding="utf-8")
+    curves_path = save_learning_curves(history, best_epoch, report_dir / "learning_curves.png")
+    print(f"Historique enregistré : {history_path}")
+    print(f"Courbes d'apprentissage : {curves_path}")
+
+    # Évaluation finale stricte sur le split `test` avec le meilleur checkpoint.
+    test_ds = PantsDataset(args.index, root_dir, split="test", transform=build_eval_transforms(224))
+    if len(test_ds) > 0 and args.out.is_file():
+        from src.vision.evaluate import evaluate_predictions
+
+        test_metrics = evaluate_predictions(
+            checkpoint_path=args.out,
+            index_path=args.index,
+            split="test",
+            batch_size=args.batch_size,
+            limit=args.limit,
+            root_dir=root_dir,
+        )
+        metrics_path = report_dir / "test_metrics.json"
+        metrics_payload = {
+            "checkpoint": str(args.out),
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val,
+            "split": "test",
+            "metrics": test_metrics,
+        }
+        metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+        print(f"Métriques finales [test] enregistrées : {metrics_path}")
+        for key, value in test_metrics.items():
+            print(f"  {key:>24} : {value:.4f}")
+
 
 def parse_args() -> argparse.Namespace:
     """Arguments en ligne de commande."""
     parser = argparse.ArgumentParser(description="Entraîne le modèle bi-vue PatternSewAI.")
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--patience", type=int, default=4, help="Early stopping (0 = désactivé).")
     parser.add_argument("--batch-size", type=int, default=16)

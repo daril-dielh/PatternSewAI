@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
+from tqdm import tqdm
 
 DEFAULT_DATASETS: dict[str, str] = {
     "pants_straight_sides": "pants_straight_sides_1000",
@@ -41,7 +42,7 @@ def _is_valid_sample(front: Path, back: Path, spec: Path) -> bool:
         json.JSONDecodeError,
         ValueError,
     ) as exc:
-        print(f"Échantillon ignoré (fichier corrompu : {front.parent.name}) -> {exc}")
+        tqdm.write(f"Échantillon ignoré (fichier corrompu : {front.parent.name}) -> {exc}")
         return False
     return True
 
@@ -50,11 +51,16 @@ def scan_datasets(
     root_dir: Path,
     datasets: dict[str, str] | None = None,
     seed: int = 42,
-    train_ratio: float = 0.8,
-    val_ratio: float = 0.0,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.1,
     verify_files: bool = False,
 ) -> list[GarmentSample]:
-    """Parcourt les dossiers de datasets et attribue un split par ID (défaut : 80 % train / 20 % test)."""
+    """Parcourt les dossiers de datasets et attribue un split par ID (défaut : 70 % train / 10 % val / 20 % test)."""
+    if train_ratio <= 0 or val_ratio <= 0 or train_ratio + val_ratio >= 1.0:
+        raise ValueError(
+            "Ratios de découpage invalides : il faut train_ratio > 0, val_ratio > 0 "
+            "et train_ratio + val_ratio < 1.0."
+        )
     sources = datasets or DEFAULT_DATASETS
     raw_items: list[tuple[str, str, Path, Path, Path]] = []
 
@@ -63,18 +69,28 @@ def scan_datasets(
         if not dataset_path.is_dir():
             continue
 
-        for sample_dir in sorted(dataset_path.iterdir()):
-            if not sample_dir.is_dir():
-                continue
+        sample_dirs = [p for p in sorted(dataset_path.iterdir()) if p.is_dir()]
+        skipped = 0
+        progress = tqdm(
+            sample_dirs,
+            desc=f"Indexation [{style}]",
+            unit="vêtement",
+        )
+        for sample_dir in progress:
             gid = sample_dir.name
             front = sample_dir / f"{gid}_camera_front.png"
             back = sample_dir / f"{gid}_camera_back.png"
             spec = sample_dir / "specification.json"
             if not (front.is_file() and back.is_file() and spec.is_file()):
+                skipped += 1
+                progress.set_postfix(valides=len(raw_items), ignores=skipped)
                 continue
             if verify_files and not _is_valid_sample(front, back, spec):
+                skipped += 1
+                progress.set_postfix(valides=len(raw_items), ignores=skipped)
                 continue
             raw_items.append((gid, style, front, back, spec))
+            progress.set_postfix(valides=len(raw_items), ignores=skipped)
 
     rng = random.Random(seed)
     rng.shuffle(raw_items)
@@ -118,4 +134,10 @@ if __name__ == "__main__":
     records = scan_datasets(project_root, verify_files=True)
     out = project_root / "outputs" / "dataset_index.json"
     save_index(records, out)
-    print(f"Index généré : {len(records)} pantalons -> {out}")
+    n_train = sum(1 for r in records if r.split == "train")
+    n_val = sum(1 for r in records if r.split == "val")
+    n_test = sum(1 for r in records if r.split == "test")
+    print(
+        f"Index généré : {len(records)} pantalons "
+        f"(train={n_train}, val={n_val}, test={n_test}) -> {out}"
+    )

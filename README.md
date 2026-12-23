@@ -43,9 +43,9 @@ Chaque sous-dossier `<garment_id>/` doit contenir :
 
 ---
 
-### Étape 3 — Générer l'index et le découpage `train` / `test` (80 % / 20 %)
+### Étape 3 — Générer l'index et le découpage `train` / `val` / `test` (70 % / 10 % / 20 %)
 
-Cette commande scanne les deux datasets, vérifie l'intégrité des images PNG et des fichiers `specification.json` (les échantillons corrompus ou tronqués sont ignorés avec un avertissement), attribue un split déterministe par identifiant de vêtement (**80 % `train`**, **20 % `test`**, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
+Cette commande scanne les deux datasets, vérifie l'intégrité des images PNG et des fichiers `specification.json` (les échantillons corrompus ou tronqués sont ignorés avec un avertissement), attribue un split déterministe par identifiant de vêtement (**70 % `train`**, **10 % `val`**, **20 % `test`**, `seed=42`, sans fuite entre splits) et crée `outputs/dataset_index.json` :
 
 ```bash
 uv run python -m src.data.build_index
@@ -74,6 +74,7 @@ uv run python -m src.vision.train --epochs 2 --batch-size 4 --limit 16 --no-pret
 Principales options disponibles (`src/vision/train.py`) :
 - `--index` : chemin de l'index JSON (défaut : `outputs/dataset_index.json`)
 - `--out` : chemin du checkpoint de sortie (défaut : `checkpoints/dual_view_pants.pt`)
+- `--report-dir` : dossier des rapports générés (défaut : `outputs/`)
 - `--epochs` : nombre maximal d'époques (défaut : `15`, avec `AdamW` + scheduler cosinus)
 - `--patience` : arrêt anticipé si la perte de validation ne s'améliore plus pendant N époques (défaut : `4`, `0` pour désactiver)
 - `--batch-size` : taille des lots (défaut : `16`)
@@ -82,8 +83,11 @@ Principales options disponibles (`src/vision/train.py`) :
 - `--no-pretrained` : désactive les poids ImageNet (activés par défaut)
 - `--limit` : limite le nombre d'exemples par split (utile pour tester rapidement)
 
-Sortie :
+Sorties :
 - `checkpoints/dual_view_pants.pt` (meilleur modèle selon la perte de validation, incluant les poids et les `param_ranges` nécessaires à la dé-normalisation).
+- `outputs/training_history.json` (historique par époque `train`/`val`).
+- `outputs/learning_curves.png` (courbes de perte et d'exactitude avec repère du meilleur modèle).
+- `outputs/test_metrics.json` (métriques finales évaluées sur le split `test` avec le meilleur checkpoint).
 
 ---
 
