@@ -19,7 +19,6 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.geometry.parametric import PanelCAD, layout_cad_panels
 from src.geometry.personalize import BodyMeasurements
 from src.pipeline import reconstruct_pattern_pipeline
-from src.vision.evaluate import DEFAULT_CHECKPOINT
 
 BANNER_PATH = PROJECT_ROOT / "app" / "assets" / "patternsewai_banner.png"
 
@@ -259,12 +258,6 @@ with st.sidebar:
     seam_allowance_cm = st.number_input(
         "Marge de couture (cm)", min_value=0.0, max_value=5.0, value=1.0
     )
-    has_checkpoint = DEFAULT_CHECKPOINT.is_file()
-    allow_fallback = st.checkbox(
-        "Mode démo si checkpoint absent",
-        value=not has_checkpoint,
-        help="Utilise une prédiction par défaut si checkpoints/dual_view_pants.pt n'existe pas.",
-    )
 
 col1, col2 = st.columns(2)
 with col1:
@@ -305,7 +298,6 @@ if st.button("Générer le patron", type="primary", use_container_width=True):
                         back_path=back_path,
                         measurements=measurements,
                         output_dir=work_dir / "exports",
-                        allow_fallback=allow_fallback,
                     )
             except FileNotFoundError as exc:
                 st.error(str(exc))
