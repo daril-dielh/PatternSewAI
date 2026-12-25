@@ -120,6 +120,99 @@ def _style_modulators(style: str, predicted_params: dict[str, float]) -> dict[st
     }
 
 
+@dataclass(frozen=True)
+class PlacedPanel:
+    """Positionnement 2D calculé d'une pièce sur le plan de coupe (en cm)."""
+
+    name: str
+    shift_x: float
+    shift_y: float
+    width_cm: float
+    height_cm: float
+
+
+def layout_cad_panels(
+    cad_panels: dict[str, PanelCAD],
+    gap_x: float = 10.0,
+    gap_y: float = 14.0,
+    pair_gap_x: float = 6.0,
+) -> tuple[list[PlacedPanel], float, float]:
+    """Dispose les jambes sur la rangée supérieure et les ceintures centrées dessous.
+
+    Retourne `(placements, total_width_cm, total_height_cm)` avec `y = 0` en bas.
+    """
+    legs = [
+        p for p in cad_panels.values() if p.role in {"front", "back"} and not p.cut_polygon.is_empty
+    ]
+    waistbands = [
+        p for p in cad_panels.values() if p.role == "waistband" and not p.cut_polygon.is_empty
+    ]
+    others = [
+        p
+        for p in cad_panels.values()
+        if p.role not in {"front", "back", "waistband"} and not p.cut_polygon.is_empty
+    ]
+
+    placements: list[PlacedPanel] = []
+    leg_row_items = legs + others
+
+    # Largeur de la rangée des jambes (espace réduit entre L/R d'une même paire).
+    leg_widths = [p.cut_polygon.bounds[2] - p.cut_polygon.bounds[0] for p in leg_row_items]
+    leg_heights = [p.cut_polygon.bounds[3] - p.cut_polygon.bounds[1] for p in leg_row_items]
+    leg_gaps: list[float] = []
+    for i in range(max(len(leg_row_items) - 1, 0)):
+        same_role = leg_row_items[i].role == leg_row_items[i + 1].role
+        leg_gaps.append(pair_gap_x if same_role else gap_x)
+    legs_total_w = sum(leg_widths) + sum(leg_gaps)
+    legs_max_h = max(leg_heights, default=0.0)
+
+    # Largeur de la rangée des ceintures.
+    wb_widths = [p.cut_polygon.bounds[2] - p.cut_polygon.bounds[0] for p in waistbands]
+    wb_heights = [p.cut_polygon.bounds[3] - p.cut_polygon.bounds[1] for p in waistbands]
+    wb_total_w = sum(wb_widths) + gap_x * max(len(waistbands) - 1, 0)
+    wb_max_h = max(wb_heights, default=0.0)
+
+    total_w = max(legs_total_w, wb_total_w)
+    leg_base_y = (wb_max_h + gap_y) if waistbands else 0.0
+    total_h = leg_base_y + legs_max_h
+
+    # Placement rangée jambes (centrée horizontalement, alignée sur l'ourlet en bas).
+    cursor_x = (total_w - legs_total_w) / 2.0
+    for i, panel in enumerate(leg_row_items):
+        minx, miny, maxx, maxy = panel.cut_polygon.bounds
+        w = maxx - minx
+        h = maxy - miny
+        placements.append(
+            PlacedPanel(
+                name=panel.name,
+                shift_x=cursor_x - minx,
+                shift_y=leg_base_y - miny,
+                width_cm=w,
+                height_cm=h,
+            )
+        )
+        cursor_x += w + (leg_gaps[i] if i < len(leg_gaps) else 0.0)
+
+    # Placement rangée ceintures (centrée sous les jambes).
+    cursor_x = (total_w - wb_total_w) / 2.0
+    for i, panel in enumerate(waistbands):
+        minx, miny, maxx, maxy = panel.cut_polygon.bounds
+        w = maxx - minx
+        h = maxy - miny
+        placements.append(
+            PlacedPanel(
+                name=panel.name,
+                shift_x=cursor_x - minx,
+                shift_y=-miny,
+                width_cm=w,
+                height_cm=h,
+            )
+        )
+        cursor_x += w + (gap_x if i < len(waistbands) - 1 else 0.0)
+
+    return placements, total_w, total_h
+
+
 def _build_leg_panel_cad(
     name: str,
     role: str,
@@ -137,13 +230,13 @@ def _build_leg_panel_cad(
 ) -> PanelCAD:
     """Construit une pièce de jambe courbée (short sans genou ou pantalon avec genou)."""
     crotch_y = max(total_h - crotch_drop, 5.0)
-    hip_y = crotch_y + crotch_drop * 0.36
+    hip_y = crotch_y + crotch_drop * 0.38
     knee_y = crotch_y * 0.52
 
-    side_waist_x = -waist_w * 0.52
-    center_waist_x = waist_w * 0.48
-    side_hip_x = -hip_w * 0.54
-    center_hip_x = hip_w * 0.46
+    side_waist_x = -waist_w * 0.50
+    center_waist_x = waist_w * 0.50
+    side_hip_x = -hip_w * 0.52
+    center_hip_x = hip_w * 0.48
     crotch_x = center_hip_x + crotch_ext
     side_knee_x = -knee_w * 0.50
     in_knee_x = knee_w * 0.50
@@ -152,24 +245,25 @@ def _build_leg_panel_cad(
 
     waist_pts = _quad_bezier(
         (side_waist_x, total_h),
-        (0.0, total_h + center_rise * 0.35),
+        (0.0, total_h + center_rise * 0.40),
         (center_waist_x, total_h + center_rise),
         steps=6,
     )
+    # Courbe de fourche en J : descente presque verticale puis arrondi franc vers la pointe.
     crotch_pts = _cubic_bezier(
         (center_waist_x, total_h + center_rise),
-        (center_hip_x * 0.92, hip_y + (total_h - hip_y) * 0.35),
-        (center_hip_x, crotch_y + 1.2),
+        (center_waist_x + (center_hip_x - center_waist_x) * 0.35, hip_y + (total_h - hip_y) * 0.25),
+        (center_hip_x, crotch_y + crotch_drop * 0.14),
         (crotch_x, crotch_y),
-        steps=14,
+        steps=16,
     )
 
     if has_knee:
         inseam_pts = _quad_bezier(
             (crotch_x, crotch_y),
-            ((crotch_x + in_knee_x) * 0.45, (crotch_y + knee_y) * 0.52),
+            ((crotch_x + in_knee_x) * 0.44, (crotch_y + knee_y) * 0.52),
             (in_knee_x, knee_y),
-            steps=8,
+            steps=10,
         ) + [(in_hem_x, 0.0)]
         side_lower = [(side_hem_x, 0.0), (side_knee_x, knee_y)]
         side_upper_start = (side_knee_x, knee_y)
@@ -177,22 +271,23 @@ def _build_leg_panel_cad(
         # Short / bermuda court : entrejambe directe galbée de la fourche à l'ourlet cuisse.
         inseam_pts = _quad_bezier(
             (crotch_x, crotch_y),
-            ((crotch_x + in_hem_x) * 0.48, crotch_y * 0.50),
+            ((crotch_x + in_hem_x) * 0.46, crotch_y * 0.50),
             (in_hem_x, 0.0),
-            steps=8,
+            steps=10,
         )
         side_lower = [(side_hem_x, 0.0)]
         side_upper_start = (side_hem_x, 0.0)
 
     side_upper = _cubic_bezier(
         side_upper_start,
-        (side_hip_x * 1.03, crotch_y + (hip_y - crotch_y) * 0.25),
-        (side_hip_x, hip_y + (total_h - hip_y) * 0.35),
+        (side_hip_x, crotch_y + (hip_y - crotch_y) * 0.22),
+        (side_hip_x * 1.01, hip_y + (total_h - hip_y) * 0.30),
         (side_waist_x, total_h),
         steps=12,
     )
 
-    coords = waist_pts[:-1] + crotch_pts[:-1] + inseam_pts[:-1] + side_lower + side_upper[:-1]
+    # IMPORTANT : conserver le dernier point de `inseam_pts` (in_hem_x, 0.0) pour un ourlet plat.
+    coords = waist_pts[:-1] + crotch_pts[:-1] + inseam_pts + side_lower[:-1] + side_upper[:-1]
     if mirror:
         coords = _mirror_x(list(reversed(coords)))
 
@@ -201,30 +296,39 @@ def _build_leg_panel_cad(
         seam_poly = seam_poly.buffer(0)
     cut_poly = apply_seam_allowance(seam_poly, seam_allowance_cm)
 
-    grainline = ((0.0, total_h * 0.10), (0.0, total_h * 0.88))
+    grainline = ((0.0, total_h * 0.12), (0.0, total_h * 0.86))
+    # Crans d'assemblage : 1 cran côté sur le devant, 2 crans côté sur le dos (convention couture).
     sign = -1.0 if mirror else 1.0
-    notches = [((sign * side_hip_x, crotch_y), (sign * (side_hip_x + 1.4), crotch_y))]
+    notch_len = 1.2
+    side_crotch_x = sign * side_hip_x
+    crotch_tip_x = sign * crotch_x
+    in_crotch_dir = -sign
+
+    notches = [((side_crotch_x, crotch_y), (side_crotch_x + sign * notch_len, crotch_y))]
+    if role == "back":
+        notches.append(
+            (
+                (side_crotch_x, crotch_y + 1.4),
+                (side_crotch_x + sign * notch_len, crotch_y + 1.4),
+            )
+        )
     raw_refs: list[tuple[str, tuple[float, float], tuple[float, float]]] = [
         (
             "Fourche",
-            (min(side_hip_x, -crotch_x) if mirror else side_hip_x, crotch_y),
-            (crotch_x * sign, crotch_y),
+            (side_crotch_x, crotch_y),
+            (crotch_tip_x, crotch_y),
         ),
     ]
     if has_knee:
+        sk_x = sign * side_knee_x
+        ik_x = sign * in_knee_x
         notches.extend(
             [
-                ((sign * side_knee_x, knee_y), (sign * (side_knee_x + 1.4), knee_y)),
-                ((sign * in_knee_x, knee_y), (sign * (in_knee_x - 1.4), knee_y)),
+                ((sk_x, knee_y), (sk_x + sign * notch_len, knee_y)),
+                ((ik_x, knee_y), (ik_x + in_crotch_dir * notch_len, knee_y)),
             ]
         )
-        raw_refs.append(
-            (
-                "Genou",
-                (min(side_knee_x, in_knee_x) * sign, knee_y),
-                (max(side_knee_x, in_knee_x) * sign, knee_y),
-            )
-        )
+        raw_refs.append(("Genou", (sk_x, knee_y), (ik_x, knee_y)))
 
     ref_clean: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
     for label, p_a, p_b in raw_refs:
@@ -271,9 +375,10 @@ def build_parametric_pants_cad(
     waist_front = (measurements.waist_cm + ease) * 0.24
     waist_back = (measurements.waist_cm + ease) * 0.26
 
-    min_thigh_half = (measurements.thigh_cm + ease * 0.5) * 0.5 * wideness_f
-    hip_front = max((measurements.hip_cm + ease) * 0.24 * wideness_f, min_thigh_half * 0.90)
-    hip_back = max((measurements.hip_cm + ease) * 0.26 * wideness_f, min_thigh_half * 1.08)
+    # Répartition devant/dos cohérente avec le tour de bassin et le tour d'une cuisse complète.
+    thigh_target = (measurements.thigh_cm + ease * 0.5) * wideness_f
+    hip_front = max((measurements.hip_cm + ease) * 0.24 * wideness_f, thigh_target * 0.42)
+    hip_back = max((measurements.hip_cm + ease) * 0.26 * wideness_f, thigh_target * 0.46)
 
     # Pour un short (coupe au-dessus du genou), le bas suit la cuisse plutôt que la cheville.
     ankle_weight = _clamp((mods["length_ratio"] - 0.35) / 0.55, 0.0, 1.0)
@@ -287,7 +392,7 @@ def build_parametric_pants_cad(
     knee_back = (hip_back + hem_back) * 0.52
 
     crotch_ext_front = max(hip_front * 0.18, 4.0)
-    crotch_ext_back = max(hip_back * 0.34, 7.5)
+    crotch_ext_back = max(hip_back * 0.30, 7.0)
 
     cad_panels: dict[str, PanelCAD] = {
         "Lfront": _build_leg_panel_cad(

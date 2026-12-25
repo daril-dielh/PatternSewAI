@@ -12,6 +12,7 @@ from src.geometry.parametric import (
     build_parametric_pants_cad,
     build_parametric_pants_pattern,
     classify_garment_length,
+    layout_cad_panels,
     summarize_pattern_panels,
 )
 from src.geometry.parser import PanelSpec, PatternSpecification, load_specification
@@ -176,3 +177,57 @@ def test_short_vs_trouser_distinct_geometry() -> None:
     assert long_h > 95.0
     assert all(label != "Genou" for label, _, _ in short_cad["Lfront"].reference_lines)
     assert any(label == "Genou" for label, _, _ in long_cad["Lfront"].reference_lines)
+
+
+def test_hem_is_flat_and_layout_separates_waistbands(tmp_path: Path) -> None:
+    """Vérifie que l'ourlet est bien horizontal (pas en pointe) et que la ceinture est en rangée basse."""
+    measurements = BodyMeasurements(
+        waist_cm=76.0,
+        hip_cm=98.0,
+        thigh_cm=58.0,
+        hem_cm=40.0,
+        outseam_cm=102.0,
+        inseam_cm=76.0,
+        crotch_depth_cm=26.0,
+        ease_cm=2.0,
+        seam_allowance_cm=1.0,
+    )
+    for params in (
+        {
+            "length": 42.0,
+            "crotch_depth": 0.0,
+            "low_wideness": 0.8,
+            "wideness": 1.4,
+            "wb_thickness": 1.2,
+        },
+        {
+            "length": 5.0,
+            "crotch_depth": 1.0,
+            "low_wideness": 0.6,
+            "wideness": 1.3,
+            "wb_thickness": 1.0,
+        },
+        {
+            "length": -18.0,
+            "crotch_depth": 0.0,
+            "low_wideness": 0.4,
+            "wideness": 1.2,
+            "wb_thickness": 1.0,
+        },
+    ):
+        cad = build_parametric_pants_cad("wb_pants_straight", params, measurements)
+        for leg_name in ("Lfront", "Rfront", "Lback", "Rback"):
+            hem_pts = [x for x, y in cad[leg_name].seam_polygon.exterior.coords if abs(y) < 1e-6]
+            assert len(hem_pts) >= 2
+            assert max(hem_pts) - min(hem_pts) >= 12.0
+
+        placements, _, _ = layout_cad_panels(cad)
+        by_name = {p.name: p for p in placements}
+        assert by_name["wb_front"].shift_y < by_name["Lfront"].shift_y
+
+        polys = {k: v.cut_polygon for k, v in cad.items()}
+        seams = {k: v.seam_polygon for k, v in cad.items()}
+        svg_path = export_svg(polys, tmp_path / "cad.svg", seam_polygons=seams, cad_panels=cad)
+        pdf_path = export_pdf(polys, tmp_path / "cad.pdf", seam_polygons=seams, cad_panels=cad)
+        assert "viewBox=" in svg_path.read_text(encoding="utf-8")
+        assert pdf_path.stat().st_size > 0

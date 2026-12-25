@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.geometry.parametric import PanelCAD
+from src.geometry.parametric import PanelCAD, layout_cad_panels
 from src.geometry.personalize import BodyMeasurements
 from src.pipeline import reconstruct_pattern_pipeline
 from src.vision.evaluate import DEFAULT_CHECKPOINT
@@ -33,47 +33,66 @@ st.set_page_config(page_title="PatternSewAI — Pantalons", layout="wide")
 
 
 def _plot_cad_pattern(cad_panels: dict[str, PanelCAD]) -> plt.Figure:
-    """Dessine le plan de coupe CAO complet (coupe, couture, droit-fil, crans, cotes)."""
-    fig, ax = plt.subplots(figsize=(13, 6.2), facecolor="#fafafa")
+    """Dessine le plan de coupe CAO équilibré (jambes + ceintures centrées, légende hors zone)."""
+    placements, total_w, total_h = layout_cad_panels(cad_panels)
+    aspect = max(total_w / max(total_h, 1.0), 1.2)
+    fig_w = 13.0
+    fig_h = max(min(fig_w / aspect + 1.4, 8.6), 5.2)
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), facecolor="#f8fafc")
     ax.set_facecolor("#ffffff")
 
-    offset_x = 0.0
-    for name, panel in cad_panels.items():
+    for placed in placements:
+        panel = cad_panels[placed.name]
         cut = panel.cut_polygon
         seam = panel.seam_polygon
         if cut.is_empty:
             continue
         stroke, fill = ROLE_COLORS.get(panel.role, ("#1f2937", "#e5e7eb"))
+        shift_x = placed.shift_x
+        shift_y = placed.shift_y
         minx, miny, maxx, maxy = cut.bounds
-        shift_x = offset_x - minx
-        shift_y = -miny
 
-        # 1. Ligne de coupe extérieure (trait plein) + remplissage léger.
+        # 1. Ligne de coupe extérieure (trait plein) + remplissage contrasté.
         cut_xs = [x + shift_x for x, _ in cut.exterior.coords]
         cut_ys = [y + shift_y for _, y in cut.exterior.coords]
-        ax.fill(cut_xs, cut_ys, color=fill, alpha=0.55)
-        ax.plot(cut_xs, cut_ys, color=stroke, linewidth=1.9)
+        ax.fill(cut_xs, cut_ys, color=fill, alpha=0.65, zorder=2)
+        ax.plot(cut_xs, cut_ys, color=stroke, linewidth=2.0, zorder=3)
 
         # 2. Ligne de couture intérieure (pointillés).
         seam_xs = [x + shift_x for x, _ in seam.exterior.coords]
         seam_ys = [y + shift_y for _, y in seam.exterior.coords]
-        ax.plot(seam_xs, seam_ys, color=stroke, linewidth=1.1, linestyle="--", alpha=0.9)
+        ax.plot(
+            seam_xs,
+            seam_ys,
+            color=stroke,
+            linewidth=1.05,
+            linestyle="--",
+            alpha=0.9,
+            zorder=4,
+        )
 
-        # 3. Lignes de repère (fourche / genou).
+        # 3. Lignes de repère (fourche / genou) avec étiquette décalée au centre du trait.
         for label, p_a, p_b in panel.reference_lines:
             ax.plot(
                 [p_a[0] + shift_x, p_b[0] + shift_x],
                 [p_a[1] + shift_y, p_b[1] + shift_y],
-                color="#6b7280",
-                linewidth=0.75,
+                color="#64748b",
+                linewidth=0.85,
                 linestyle=":",
+                zorder=4,
             )
+            mid_ref_x = (p_a[0] + p_b[0]) / 2.0 + shift_x
             ax.text(
-                p_a[0] + shift_x + 1.0,
-                p_a[1] + shift_y + 0.8,
+                mid_ref_x,
+                p_a[1] + shift_y + 1.0,
                 label,
-                fontsize=7,
-                color="#4b5563",
+                ha="center",
+                va="bottom",
+                fontsize=7.2,
+                color="#475569",
+                bbox={"boxstyle": "round,pad=0.12", "fc": "#ffffff", "ec": "none", "alpha": 0.75},
+                zorder=5,
             )
 
         # 4. Flèche de droit-fil.
@@ -82,7 +101,8 @@ def _plot_cad_pattern(cad_panels: dict[str, PanelCAD]) -> plt.Figure:
             "",
             xy=(g1[0] + shift_x, g1[1] + shift_y),
             xytext=(g0[0] + shift_x, g0[1] + shift_y),
-            arrowprops={"arrowstyle": "<->", "color": "#2563eb", "lw": 1.1},
+            arrowprops={"arrowstyle": "<->", "color": "#2563eb", "lw": 1.25},
+            zorder=4,
         )
 
         # 5. Crans d'assemblage.
@@ -91,40 +111,122 @@ def _plot_cad_pattern(cad_panels: dict[str, PanelCAD]) -> plt.Figure:
                 [n0[0] + shift_x, n1[0] + shift_x],
                 [n0[1] + shift_y, n1[1] + shift_y],
                 color="#dc2626",
-                linewidth=1.5,
+                linewidth=1.8,
+                solid_capstyle="butt",
+                zorder=6,
             )
 
-        width_cm = maxx - minx
-        height_cm = maxy - miny
         cx = shift_x + (minx + maxx) / 2.0
-        cy = shift_y + (miny + maxy) / 2.0
+        if panel.role == "waistband":
+            # Étiquette placée au-dessus de la ceinture pour ne jamais masquer la pièce.
+            ax.text(
+                cx,
+                shift_y + maxy + 2.2,
+                f"{panel.name}  ({placed.width_cm:.1f} × {placed.height_cm:.1f} cm)",
+                ha="center",
+                va="bottom",
+                fontsize=8.2,
+                fontweight="bold",
+                color="#78350f",
+                bbox={
+                    "boxstyle": "round,pad=0.22",
+                    "fc": "#fffbeb",
+                    "ec": stroke,
+                    "lw": 0.9,
+                    "alpha": 0.95,
+                },
+                zorder=7,
+            )
+        else:
+            # Place l'étiquette dans la plus grande zone verticale libre entre repères (sans masquer Fourche/Genou).
+            y_low = shift_y + miny + 1.5
+            y_high = shift_y + maxy - 3.0
+            ref_ys = sorted(
+                p_a[1] + shift_y
+                for _, p_a, _ in panel.reference_lines
+                if y_low < p_a[1] + shift_y < y_high
+            )
+            bands = list(zip([y_low, *ref_ys], [*ref_ys, y_high], strict=True))
+            best_low, best_high = max(bands, key=lambda b: b[1] - b[0])
+            cy = (best_low + best_high) / 2.0
+            label_x = g0[0] + shift_x
+            ax.text(
+                label_x,
+                cy,
+                f"{panel.name}\n{placed.width_cm:.1f} × {placed.height_cm:.1f} cm",
+                ha="center",
+                va="center",
+                fontsize=8.0,
+                fontweight="bold",
+                color="#0f172a",
+                bbox={
+                    "boxstyle": "round,pad=0.25",
+                    "fc": "#ffffff",
+                    "ec": stroke,
+                    "lw": 0.9,
+                    "alpha": 0.94,
+                },
+                zorder=7,
+            )
+
+    # Échelle graphique de référence (20 cm) en bas à gauche.
+    pad_x = 8.0
+    pad_bottom = 11.0
+    pad_top = 8.0
+    scale_len = 20.0
+    if total_w >= 40.0:
+        sx0, sx1, sy = 0.0, scale_len, -6.0
+        ax.plot([sx0, sx1], [sy, sy], color="#0f172a", linewidth=2.0, zorder=6)
+        ax.plot([sx0, sx0], [sy - 1.2, sy + 1.2], color="#0f172a", linewidth=1.6, zorder=6)
+        ax.plot([sx1, sx1], [sy - 1.2, sy + 1.2], color="#0f172a", linewidth=1.6, zorder=6)
         ax.text(
-            cx,
-            cy,
-            f"{name}\n{width_cm:.1f} × {height_cm:.1f} cm",
+            (sx0 + sx1) / 2.0,
+            sy - 1.8,
+            f"{scale_len:.0f} cm",
             ha="center",
-            va="center",
-            fontsize=8.5,
+            va="top",
+            fontsize=7.5,
             fontweight="bold",
-            color="#111827",
-            bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": stroke, "alpha": 0.85},
+            color="#0f172a",
         )
-        offset_x += width_cm + 10.0
+
+    ax.set_xlim(-pad_x, total_w + pad_x)
+    ax.set_ylim(-pad_bottom, total_h + pad_top)
+    ax.set_aspect("equal", adjustable="box")
+
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["left"].set_color("#cbd5e1")
+    ax.spines["bottom"].set_color("#cbd5e1")
 
     legend_items = [
-        Line2D([0], [0], color="#1e3a8a", lw=2, label="Devant (coupe)"),
-        Line2D([0], [0], color="#0f766e", lw=2, label="Dos (coupe)"),
-        Line2D([0], [0], color="#b45309", lw=2, label="Ceinture (si présente)"),
-        Line2D([0], [0], color="#374151", lw=1.2, ls="--", label="Ligne de couture"),
-        Line2D([0], [0], color="#2563eb", lw=1.2, label="Droit-fil"),
-        Line2D([0], [0], color="#dc2626", lw=1.5, label="Crans d'assemblage"),
+        Line2D([0], [0], color="#1e3a8a", lw=2.2, label="Devant (coupe)"),
+        Line2D([0], [0], color="#0f766e", lw=2.2, label="Dos (coupe)"),
+        Line2D([0], [0], color="#b45309", lw=2.2, label="Ceinture"),
+        Line2D([0], [0], color="#334155", lw=1.2, ls="--", label="Ligne de couture"),
+        Line2D([0], [0], color="#2563eb", lw=1.3, label="Droit-fil"),
+        Line2D([0], [0], color="#dc2626", lw=1.8, label="Crans d'assemblage"),
     ]
-    ax.legend(handles=legend_items, loc="upper right", fontsize=8, frameon=True, ncol=2)
-    ax.set_aspect("equal", adjustable="datalim")
-    ax.set_xlabel("Largeur (cm)")
-    ax.set_ylabel("Hauteur (cm)")
-    ax.set_title("Plan de coupe CAO — Patron personnalisé (échelle réelle en cm)")
-    ax.grid(True, linestyle="--", alpha=0.28)
+    ax.set_xlabel("Largeur (cm)", fontsize=9, color="#334155")
+    ax.set_ylabel("Hauteur (cm)", fontsize=9, color="#334155")
+    ax.set_title(
+        "Plan de coupe CAO — Patron personnalisé (échelle réelle en cm)",
+        fontsize=12.5,
+        fontweight="bold",
+        color="#0f172a",
+        pad=30,
+    )
+    ax.legend(
+        handles=legend_items,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        fontsize=8.2,
+        frameon=True,
+        facecolor="#ffffff",
+        edgecolor="#e2e8f0",
+        ncol=6,
+    )
+    ax.grid(True, linestyle="--", linewidth=0.6, color="#cbd5e1", alpha=0.55, zorder=1)
     fig.tight_layout()
     return fig
 

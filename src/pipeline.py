@@ -45,6 +45,7 @@ def reconstruct_pattern_pipeline(
         polygons,
         output_dir / "pattern.pdf",
         seam_polygons=seam_polygons,
+        cad_panels=cad_panels,
     )
     dxf_path = export_dxf(
         polygons,
